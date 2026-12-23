@@ -68,10 +68,23 @@ npm run lint
 npm run build
 ```
 
+## 引用的开源项目与致谢
+
+本项目使用了以下开源项目或设计参考，特此说明并致谢：
+
+| 项目 | 许可协议 | 用途说明 |
+| --- | --- | --- |
+| [kepano/defuddle](https://github.com/kepano/defuddle) | MIT | 独立按需网页正文与元数据抽取主引擎 |
+| [mozilla/readability](https://github.com/mozilla/readability) | Apache-2.0 | 网页正文抽取与回退引擎 |
+| [mixmark-io/turndown](https://github.com/mixmark-io/turndown) | MIT | 将抽取后的 HTML 正文转换为结构化 Markdown |
+| [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass) | MIT | WebGL2 共享上下文液态玻璃渲染核心与控件物理模型（上游源码与 [MIT 协议](src/liquid-glass/upstream/LICENSE) 保留于 `src/liquid-glass/upstream/`） |
+| [Kubai Icons](https://icons.kubai.design/)（`kubai-icons`） | MIT | 内联线性 SVG 图标集与悬停动效定义 |
+| [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) | — | 摘要详细程度四档按「取舍原则」定义语义的设计参考 |
+
+构建工具链基于 [Vite](https://github.com/vitejs/vite)（MIT）、[esbuild](https://github.com/evanw/esbuild)（MIT）与 [TypeScript](https://github.com/microsoft/TypeScript)（Apache-2.0）。
+
+同时感谢 [Linux Do 论坛](https://linux.do) 的讨论与反馈。
+
 ## License
 
 [MIT](LICENSE)
-
-## 致谢
-
-感谢 [Linux Do 论坛](https://linux.do) 的讨论与反馈。
