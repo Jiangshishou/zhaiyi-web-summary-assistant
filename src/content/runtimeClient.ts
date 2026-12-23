@@ -1,88 +1,37 @@
 import { sendRuntimeMessage } from "./sendMessage";
 import type { RuntimeRequest } from "../shared/messages";
-import type {
-  PanelState,
-  ProviderId,
-  ProviderSettings,
-  Settings,
-  SummaryCachePolicy,
-  SourcePayload,
-  SubtitleSegment,
-  SubtitleTranslationTarget
-} from "../shared/types";
+import type { PanelState, ProviderId, ProviderSettings, Settings, SourcePayload, SubtitleSegment, SubtitleTranslationTarget, SummaryCachePolicy } from "../shared/types";
 
-
-export function getSettings() {
-  return sendRuntimeMessage({ type: "YM_GET_SETTINGS" });
-}
-
-export function saveSettings(settings: Settings) {
-  return sendRuntimeMessage({ type: "YM_SAVE_SETTINGS", settings });
-}
-
-export function probeDeepSeekWeb() {
-  return sendRuntimeMessage({ type: "YM_PROBE_DEEPSEEK_WEB" });
-}
-
-export function getProviders() {
-  return sendRuntimeMessage({ type: "YM_GET_PROVIDERS" });
-}
-
-export function saveProviders(providers: ProviderSettings) {
-  return sendRuntimeMessage({ type: "YM_SAVE_PROVIDERS", providers });
-}
-
-export function listProviderModels(providerId: ProviderId) {
-  return sendRuntimeMessage({ type: "YM_LIST_MODELS", providerId });
-}
-
-export function getPageCache(url: string) {
-  return sendRuntimeMessage({ type: "YM_GET_PAGE_CACHE", url });
-}
-
-export function clearPageCache(url: string) {
-  return sendRuntimeMessage({ type: "YM_CLEAR_PAGE_CACHE", url });
-}
+export const getPanelBootstrap = (url: string, domain: string) => sendRuntimeMessage({ type: "YM_GET_PANEL_BOOTSTRAP", url, domain });
+export const getSettings = () => sendRuntimeMessage({ type: "YM_GET_SETTINGS" });
+export const saveSettings = (settings: Settings) => sendRuntimeMessage({ type: "YM_SAVE_SETTINGS", settings });
+export const probeDeepSeekWeb = () => sendRuntimeMessage({ type: "YM_PROBE_DEEPSEEK_WEB" });
+export const getProviders = () => sendRuntimeMessage({ type: "YM_GET_PROVIDERS" });
+export const saveProviders = (providers: ProviderSettings) => sendRuntimeMessage({ type: "YM_SAVE_PROVIDERS", providers });
+export const listProviderModels = (providerId: ProviderId) => sendRuntimeMessage({ type: "YM_LIST_MODELS", providerId });
+export const getPageCache = (url: string) => sendRuntimeMessage({ type: "YM_GET_PAGE_CACHE", url });
+export const clearPageCache = (url: string) => sendRuntimeMessage({ type: "YM_CLEAR_PAGE_CACHE", url });
+export const clearPageCaches = () => sendRuntimeMessage({ type: "YM_CLEAR_PAGE_CACHES" });
+export const getCommandShortcuts = () => sendRuntimeMessage({ type: "YM_GET_COMMAND_SHORTCUTS" });
+export const getPanelState = (domain: string) => sendRuntimeMessage({ type: "YM_GET_PANEL_STATE", domain });
+export const savePanelState = (domain: string, state: PanelState) => sendRuntimeMessage({ type: "YM_SAVE_PANEL_STATE", domain, state });
+export const fetchSourceBinary = (url: string) => sendRuntimeMessage({ type: "YM_FETCH_SOURCE_BINARY", url });
+export const openExtensionShortcuts = () => sendRuntimeMessage({ type: "YM_OPEN_EXTENSION_SHORTCUTS" });
+export const translateSubtitles = (sourceTitle: string, segments: SubtitleSegment[], targetLanguage: SubtitleTranslationTarget) =>
+  sendRuntimeMessage({ type: "YM_TRANSLATE_SUBTITLES", sourceTitle, segments, targetLanguage });
 
 export function generateSummary(source: SourcePayload, requestId?: string, traceId?: string, cachePolicy?: SummaryCachePolicy) {
-  const request: Extract<RuntimeRequest, { type: "YM_GENERATE_SUMMARY" }> = {
-    type: "YM_GENERATE_SUMMARY",
-    source,
-    ...(requestId ? { requestId } : {}),
-    ...(traceId ? { traceId } : {}),
-    ...(cachePolicy ? { cachePolicy } : {})
+  let payloadSource = source, sourceMarkdownSameAsText: boolean | undefined;
+  if (source.sourceText !== undefined || (source.sourceMarkdown !== undefined && source.sourceMarkdown === source.text)) {
+    const copy: SourcePayload = { ...source };
+    if (copy.sourceMarkdown !== undefined && copy.sourceMarkdown === copy.text) { delete copy.sourceMarkdown; sourceMarkdownSameAsText = true; }
+    delete copy.sourceText;
+    payloadSource = copy;
+  }
+  const req: Extract<RuntimeRequest, { type: "YM_GENERATE_SUMMARY" }> = {
+    type: "YM_GENERATE_SUMMARY", source: payloadSource,
+    ...(requestId ? { requestId } : {}), ...(traceId ? { traceId } : {}),
+    ...(cachePolicy ? { cachePolicy } : {}), ...(sourceMarkdownSameAsText ? { sourceMarkdownSameAsText } : {})
   };
-  return sendRuntimeMessage(request);
-}
-
-export function clearPageCaches() {
-  return sendRuntimeMessage({ type: "YM_CLEAR_PAGE_CACHES" });
-}
-
-export function getCommandShortcuts() {
-  return sendRuntimeMessage({ type: "YM_GET_COMMAND_SHORTCUTS" });
-}
-
-export function getPanelState(domain: string) {
-  return sendRuntimeMessage({ type: "YM_GET_PANEL_STATE", domain });
-}
-
-export function savePanelState(domain: string, state: PanelState) {
-  return sendRuntimeMessage({ type: "YM_SAVE_PANEL_STATE", domain, state });
-}
-
-export function fetchSourceBinary(url: string) {
-  return sendRuntimeMessage({ type: "YM_FETCH_SOURCE_BINARY", url });
-}
-
-export function openExtensionShortcuts() {
-  return sendRuntimeMessage({ type: "YM_OPEN_EXTENSION_SHORTCUTS" });
-}
-
-export function translateSubtitles(
-  sourceTitle: string,
-  segments: SubtitleSegment[],
-  targetLanguage: SubtitleTranslationTarget
-) {
-  return sendRuntimeMessage({ type: "YM_TRANSLATE_SUBTITLES", sourceTitle, segments, targetLanguage });
+  return sendRuntimeMessage(req);
 }

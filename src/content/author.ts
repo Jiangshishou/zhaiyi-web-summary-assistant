@@ -1,110 +1,89 @@
-export function findAuthorName(doc: Document, pageUrl: string): string | undefined {
-  const hostname = new URL(pageUrl).hostname;
+export type AuthorLookupContext = { hostname?: string; isDiscourse?: boolean; metaAuthor?: string; metaArticleAuthor?: string };
 
-  if (hostname === "github.com") {
-    return extractGitHubOwner(pageUrl);
-  }
+const HOST_SELECTORS: Array<[string, string[]]> = [
+  ["youtube.com", ["ytd-video-owner-renderer #channel-name a", "#owner #channel-name a", "#upload-info #channel-name a", "link[itemprop='name']"]],
+  ["bilibili.com", ["#v_upinfo .up-name", "#v_upinfo .username", ".up-info-container .up-name", ".up-name", "meta[name='author']"]],
+  ["douyin.com", ["[data-e2e='user-title']", "[data-e2e='video-author-name']", "[class*='author'] [class*='name']"]]
+];
+const DISCOURSE_SELECTORS = [
+  "article[id='post_1'] .topic-meta-data .names .full-name", "article[id='post_1'] .topic-meta-data .names .first", "article[id='post_1'] [data-user-card]",
+  ".topic-post .topic-meta-data .names .full-name", ".topic-post .topic-meta-data .names .first", ".topic-post [data-user-card]"
+];
 
-  if (hostname.includes("youtube.com")) {
-    return firstText(doc, [
-      "ytd-video-owner-renderer #channel-name a",
-      "#owner #channel-name a",
-      "#upload-info #channel-name a",
-      "link[itemprop='name']"
-    ]);
-  }
-
-  if (hostname.includes("bilibili.com")) {
-    return firstText(doc, [
-      "#v_upinfo .up-name",
-      "#v_upinfo .username",
-      ".up-info-container .up-name",
-      ".up-name",
-      "meta[name='author']"
-    ]);
-  }
-
-  if (hostname.includes("douyin.com")) {
-    return firstText(doc, [
-      "[data-e2e='user-title']",
-      "[data-e2e='video-author-name']",
-      "[class*='author'] [class*='name']"
-    ]);
-  }
-
-  if (isXHostname(hostname)) {
-    return extractXAuthorName(doc);
-  }
-
-  if (isDiscourseTopicHost(hostname, doc)) {
-    return firstText(doc, [
-      "article[id='post_1'] .topic-meta-data .names .full-name",
-      "article[id='post_1'] .topic-meta-data .names .first",
-      "article[id='post_1'] [data-user-card]",
-      ".topic-post .topic-meta-data .names .full-name",
-      ".topic-post .topic-meta-data .names .first",
-      ".topic-post [data-user-card]"
-    ]);
-  }
-
-  return firstText(doc, [
-    "meta[name='author']",
-    "meta[property='article:author']",
-    "a[rel='author']",
-    ".author",
-    "[class*='author-name']"
-  ]);
+export function extractGitHubOwner(pageUrl: string): string | undefined {
+  try {
+    const [, owner, repo] = new URL(pageUrl).pathname.split("/");
+    return owner && repo ? owner : undefined;
+  } catch { return undefined; }
 }
 
-function extractXAuthorName(doc: Document): string | undefined {
-  const direct = firstText(doc, [
-    "article [data-testid='User-Name'] a[role='link'] span span",
-    "article [data-testid='User-Name'] span"
-  ]);
-  if (direct && !direct.startsWith("@")) return direct;
-
-  const block = normalizeAuthorText(doc.querySelector("article [data-testid='User-Name']")?.textContent ?? "");
-  if (!block) return undefined;
-
-  const beforeHandle = block.split("@")[0]?.trim();
-  return normalizeAuthorText(beforeHandle || block);
+export function findAuthorName(doc: Document, pageUrl: string, context?: AuthorLookupContext): string | undefined {
+  let hostname = context?.hostname;
+  if (hostname === undefined) { try { hostname = new URL(pageUrl).hostname; } catch { hostname = ""; } }
+  if (hostname === "github.com") return extractGitHubOwner(pageUrl);
+  for (const [host, selectors] of HOST_SELECTORS) if (hostname.includes(host)) return firstText(doc, selectors);
+  if (/(^|\.)(x|twitter)\.com$/.test(hostname)) {
+    const direct = firstText(doc, ["article [data-testid='User-Name'] a[role='link'] span span", "article [data-testid='User-Name'] span"]);
+    if (direct && !direct.startsWith("@")) return direct;
+    const block = normalizeAuthorText(doc.querySelector("article [data-testid='User-Name']")?.textContent ?? "");
+    return block ? normalizeAuthorText(block.split("@")[0]?.trim() || block) : undefined;
+  }
+  if (context?.isDiscourse ?? isDiscourseTopicHost(hostname, doc)) return firstText(doc, DISCOURSE_SELECTORS);
+  return findGenericAuthorName(doc, context);
 }
 
-function isXHostname(hostname: string): boolean {
-  return hostname === "x.com" || hostname.endsWith(".x.com") || hostname === "twitter.com" || hostname.endsWith(".twitter.com");
+function findGenericAuthorName(doc: Document, context?: AuthorLookupContext): string | undefined {
+  let metaFound = context ? (normalizeAuthorText(context.metaAuthor ?? "") ?? normalizeAuthorText(context.metaArticleAuthor ?? "")) : undefined;
+  if (!context) {
+    let articleAuthor = "";
+    for (const meta of Array.from(doc.getElementsByTagName("meta"))) {
+      if (meta.getAttribute("name") === "author") { const t = normalizeAuthorText(meta.content || ""); if (t) return t; }
+      else if (!articleAuthor && meta.getAttribute("property") === "article:author") articleAuthor = meta.content || "";
+    }
+    metaFound = normalizeAuthorText(articleAuthor);
+  }
+  if (metaFound) return metaFound;
+  const root = doc.body ?? doc.documentElement;
+  if (!root) return undefined;
+  let clsAuthor: string | undefined, clsAuthorName: string | undefined;
+  const walker = doc.createTreeWalker(root, 1);
+  for (let node = walker.nextNode() as Element | null; node; node = walker.nextNode() as Element | null) {
+    if (node.tagName === "A" && node.getAttribute("rel") === "author") {
+      const text = normalizeAuthorText(node.textContent ?? "");
+      if (text) return text;
+    }
+    const cls = node.getAttribute("class");
+    if (!cls) continue;
+    if (!clsAuthor && cls.split(/\s+/).includes("author")) clsAuthor = normalizeAuthorText(node.textContent ?? "");
+    if (!clsAuthorName && cls.includes("author-name")) clsAuthorName = normalizeAuthorText(node.textContent ?? "");
+  }
+  return clsAuthor ?? clsAuthorName;
 }
 
-function isDiscourseTopicHost(hostname: string, doc: Document): boolean {
-  return hostname === "linux.do" ||
-    hostname.endsWith(".linux.do") ||
-    Boolean(doc.querySelector("meta[name='generator'][content*='Discourse'], article[id^='post_'] .topic-meta-data"));
+export function isDiscourseTopicHost(hostname: string, doc: Document, hasDiscourseGenerator?: boolean): boolean {
+  if (hostname === "linux.do" || hostname.endsWith(".linux.do") || hasDiscourseGenerator === true) return true;
+  if (hasDiscourseGenerator === undefined) {
+    for (const meta of Array.from(doc.getElementsByTagName("meta"))) {
+      if (meta.getAttribute("name") === "generator" && (meta.getAttribute("content") ?? "").includes("Discourse")) return true;
+    }
+  }
+  return Array.from(doc.getElementsByTagName("article")).some((a) => a.id.startsWith("post_") && Boolean(a.querySelector(".topic-meta-data")));
 }
 
 function firstText(doc: Document, selectors: string[]): string | undefined {
   for (const selector of selectors) {
     const node = doc.querySelector(selector);
-    const raw = readNodeText(node);
+    if (!node) continue;
+    const raw = node instanceof HTMLMetaElement ? (node.content || "")
+      : node instanceof HTMLLinkElement ? (node.getAttribute("title") || node.getAttribute("content") || "")
+      : (node.textContent ?? "");
     const text = normalizeAuthorText(raw);
     if (text) return text;
   }
   return undefined;
 }
 
-function readNodeText(node: Element | null): string {
-  if (!node) return "";
-  if (node instanceof HTMLMetaElement) return node.content || "";
-  if (node instanceof HTMLLinkElement) return node.getAttribute("title") || node.getAttribute("content") || "";
-  return node.textContent ?? "";
-}
-
 function normalizeAuthorText(value: string): string | undefined {
   const text = value.replace(/\s+/g, " ").replace(/^作者[:：]\s*/u, "").trim();
-  if (!text || text.length > 80) return undefined;
-  return text;
-}
-
-function extractGitHubOwner(pageUrl: string): string | undefined {
-  const [, owner, repo] = new URL(pageUrl).pathname.split("/");
-  if (!owner || !repo) return undefined;
-  return owner;
+  return text && text.length <= 80 ? text : undefined;
 }

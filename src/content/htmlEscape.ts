@@ -1,12 +1,9 @@
+const ESCAPE_RE = /[&<>"']/;
+const ESCAPE_ALL_RE = /[&<>"']/g;
+const ESCAPE_MAP: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#039;" };
+
 export function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("\"", "&quot;")
-    .replaceAll("'", "&#039;");
+  return ESCAPE_RE.test(value) ? value.replace(ESCAPE_ALL_RE, (ch) => ESCAPE_MAP[ch]) : value;
 }
 
-export function escapeAttribute(value: string): string {
-  return escapeHtml(value);
-}
+export const escapeAttribute = escapeHtml;

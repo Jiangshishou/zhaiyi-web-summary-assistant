@@ -1,1850 +1,903 @@
 import type { SourceExtractionDiagnostics, SourceExtractionStageFact, SourcePayload } from "../shared/types";
-import { buildSourceMetadata } from "./sourcePayload";
+import { buildDocumentMetaIndex, buildSourceMetadata, type DocumentMetaIndex } from "./sourcePayload";
 import { fetchGoogleDocsDocumentText } from "./googleDocsDocument";
+import { setTrustedInnerHTML } from "./trustedHtml";
+import { decodeXmlText } from "../shared/youtubeTranscript";
+import { ensurePageExtractor } from "./pageExtractorBridge";
 
 type BoilerplateGroupKey =
-  | "script"
-  | "embedded"
-  | "navigation"
-  | "footer"
-  | "sidebar"
-  | "form"
-  | "button"
-  | "hidden"
-  | "comment"
-  | "advertising"
-  | "newsletter"
-  | "menu"
-  | "recommendation"
-  | "related"
-  | "sharing"
-  | "byline"
-  | "modal";
-
-type ScoreCache = Map<Element, number>;
-
-// Thresholds for identifying substantial documentation content in sidebars
-const SUBSTANTIAL_CONTENT_MIN_PARAGRAPHS = 2;
-const SUBSTANTIAL_CONTENT_MIN_HEADINGS = 2;
-const MAIN_CONTENT_SELECTOR = "main,article,[role='main']";
-const HEADING_SELECTOR = "h1,h2,h3,h4,h5,h6";
-
-// Heading text patterns that signal non-content navigation sections.
-// When a heading matches, the heading and its following siblings
-// (up to the next same-level heading) are removed as boilerplate.
-const NAVIGATION_HEADING_PATTERNS = [
-  "相关", "推荐", "热门", "最新", "最多阅读", "猜你喜欢", "大家都在看",
-  "相关推荐", "相关阅读", "相关文章", "延伸阅读",
-  "related", "recommended", "trending", "popular", "more articles",
-  "you might also like", "also read", "keep reading", "up next",
-  "most read", "most viewed", "latest news",
-];
-const NAVIGATION_HEADING_REGEX = new RegExp(
-  "^(?:" + NAVIGATION_HEADING_PATTERNS.map(escapeRegex).join("|") + ")",
-  "i"
-);
-
-// Class name patterns that signal non-content elements. Used as negative
-// multipliers in scoreElement so widget/sidebar/nav containers lose to
-// real content containers in the same selector group.
-const NON_CONTENT_CLASS_PATTERNS = [
-  "nav", "footer", "sidebar", "widget", "breadcrumb", "pagination",
-  "cookie", "banner", "toolbar", "promo", "subscribe", "newsletter",
-  "recommend", "related", "trending", "popular", "share", "social",
-];
-// Match patterns at word boundaries so "nav" doesn't hit "canvas"/"innovate".
-// safe for concurrent calls: read-only regex, no shared mutable state
-const NON_CONTENT_CLASS_REGEX = new RegExp(
-  "\\b(?:" + NON_CONTENT_CLASS_PATTERNS.join("|") + ")\\b",
-  "i"
-);
-
-// Thresholds for card-grid detection: a container with many child blocks
-// where each block has a heading but little prose is likely a card listing.
-const CARD_GRID_MIN_CARDS = 4;
-const CARD_GRID_MAX_PROSE = 80;
-
-const DASHBOARD_MIN_CHART_COUNT = 2;
-const DASHBOARD_MIN_HEADING_COUNT = 6;
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function isCardGrid(candidate: Element): boolean {
-  const parent = candidate.parentElement;
-  if (!parent) return false;
-  const siblings = Array.from(parent.children).filter(
-    (c) => c.tagName === candidate.tagName
-  );
-  if (siblings.length < CARD_GRID_MIN_CARDS) return false;
-  if (!isSmallCard(candidate)) return false;
-
-  const smallCardCount = siblings.filter(isSmallCard).length;
-  return smallCardCount >= Math.ceil(siblings.length / 2);
-}
-
-// A small card has a heading but little non-heading prose text.
-function isSmallCard(el: Element): boolean {
-  const heading = el.querySelector(HEADING_SELECTOR);
-  if (!heading) return false;
-  const headings = el.querySelectorAll(HEADING_SELECTOR);
-  const headingText = Array.from(headings)
-    .map((h) => normalizeWhitespace(h.textContent ?? ""))
-    .join("").length;
-  const ownText = normalizeWhitespace(el.textContent ?? "").length;
-  return ownText - headingText <= CARD_GRID_MAX_PROSE;
-}
+  | "script" | "embedded" | "navigation" | "footer" | "sidebar" | "form" | "button"
+  | "hidden" | "comment" | "advertising" | "newsletter" | "menu" | "recommendation"
+  | "related" | "sharing" | "byline" | "modal";
 
 export interface ReadableExtractionDiagnostics {
-  bodyTextLength: number;
-  selectedTextLength: number;
-  selectedRoot: string;
-  candidateCount: number;
+  bodyTextLength: number; selectedTextLength: number; selectedRoot: string; candidateCount: number;
   candidates: Array<{ selector: string; root: string; score: number }>;
-  removedNodeCounts: Record<BoilerplateGroupKey, number>;
-  mergedBlockCount: number;
-  facts?: SourceExtractionStageFact[];
-  lowConfidence?: boolean;
-  lowConfidenceDetail?: string;
+  removedNodeCounts: Record<BoilerplateGroupKey, number>; mergedBlockCount: number;
+  facts?: SourceExtractionStageFact[]; lowConfidence?: boolean; lowConfidenceDetail?: string;
 }
 
-const boilerplateGroups: Array<{ key: BoilerplateGroupKey; selector: string }> = [
-  { key: "script", selector: "script,style,noscript" },
-  { key: "embedded", selector: "svg,canvas,iframe" },
-  { key: "navigation", selector: "nav,[role='navigation']" },
-  { key: "footer", selector: "footer" },
-  { key: "sidebar", selector: "aside,[role='complementary'],[class*='sidebar'],[id*='sidebar']" },
-  { key: "form", selector: "form" },
-  { key: "button", selector: "button" },
-  { key: "hidden", selector: "[aria-hidden='true'],[hidden]" },
-  { key: "comment", selector: ".comment,.comments,#comments,[class*='comment'],[id*='comment']" },
-  { key: "advertising", selector: "[class^='ad-'],[class*=' ad-'],[id^='ad-'],[class*='advert'],[id*='advert'],[class*='sponsor'],[id*='sponsor']" },
-  { key: "newsletter", selector: "[class*='newsletter'],[id*='newsletter']" },
-  { key: "menu", selector: "[class*='menu'],[id*='menu']" },
-  { key: "recommendation", selector: "[class*='recommend'],[id*='recommend']" },
-  { key: "related", selector: "[class*='related'],[id*='related']" },
-  { key: "sharing", selector: ".share,.share-tools,.share-buttons,.social-share,[class^='share-'],[class*=' share-'],[aria-label*='share' i],[aria-label*='分享']" }
-];
+const BP_KEYS: BoilerplateGroupKey[] = ["script", "embedded", "navigation", "footer", "sidebar", "form", "button", "hidden", "comment", "advertising", "newsletter", "menu", "recommendation", "related", "sharing"];
+const G_BITS: Record<BoilerplateGroupKey, number> = { script: 1, embedded: 2, navigation: 4, footer: 8, sidebar: 16, form: 32, button: 64, hidden: 128, comment: 256, advertising: 512, newsletter: 1024, menu: 2048, recommendation: 4096, related: 8192, sharing: 16384, modal: 0, byline: 0 };
+const FL_OPEN = 1, FL_HIDDEN = 2, FL_STYLE = 4, FL_MAIN = 8, FL_MEDIA = 16, FL_IMGPIC = 32, FL_SOCIAL = 64, FL_PRECODE = 128, FL_IND_HEAD = 256, FL_IN_LINK = 512;
+const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
+const MEDIA_TAGS = new Set(["pre", "table", "figure", "picture"]);
+const IMG_TAGS = new Set(["img", "picture"]);
+const PRE_CODE_TAGS = new Set(["pre", "code", "td", "th"]);
+const TEXT_PAT_TAGS = new Set(["p", "div", "span", "li", "h1", "h2", "h3"]);
+const TEXT_BLK_TAGS = new Set(["div", "section", "article", "main", "aside", "header", "footer", "nav"]);
+const SKIP_BODY_TAGS = new Set(["script", "style", "noscript"]);
+const WX_NOISE_TAGS = new Set(["script", "style", "noscript", "iframe"]);
+const WX_BLK_TAGS = new Set(["div", "section", "article", "blockquote", "ul", "ol", "li", "p", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "table", "tr"]);
+const PREF_SELS = ["article", "main", "[role='main']", ".markdown-body", ".docs-content", ".doc-content", ".post-content", ".entry-content", "#content", ".content"];
+const PREF_CLS = new Set(["markdown-body", "docs-content", "doc-content", "post-content", "entry-content", "content"]);
+const SIB_CLS = new Set(["content", "docs-content", "doc-content", "markdown-body"]);
 
-const preferredSelectors = [
-  "article",
-  "main",
-  "[role='main']",
-  ".markdown-body",
-  ".docs-content",
-  ".doc-content",
-  ".post-content",
-  ".entry-content",
-  "#content",
-  ".content"
-];
+const NAV_HEAD_RE = /^(?:相关|推荐|热门|最新|最多阅读|猜你喜欢|大家都在看|相关推荐|相关阅读|相关文章|延伸阅读|related|recommended|trending|popular|more articles|you might also like|also read|keep reading|up next|most read|most viewed|latest news)/i;
+const NON_CONTENT_CLS_RE = /\b(?:nav|footer|sidebar|widget|breadcrumb|pagination|cookie|banner|toolbar|promo|subscribe|newsletter|recommend|related|trending|popular|share|social)\b/i;
+const CONTENT_CLS_RE = /\b(content|article|post|main|entry|story)\b/i;
+const DATE_BYLINE_RE = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}|\b(?:by|written by)\s+[A-Z]/i;
+const SVG_ICON_RE = /(?:^|[\s_-])(?:icon|logo|octicon|sprite|chevron|arrow|caret|badge|spinner|avatar|emoji|crayons-icon)(?:$|[\s_-])/i;
+const SVG_SMALL_RE = /(?:^|\s)(?:size-\d+|size-\[\d+px\]|w-[1-9]\b|w-1\d\b|h-[1-9]\b|h-1\d\b|h-\[[1-9]\d?px\]|w-\[[1-9]\d?px\])/;
+const BODY_ROOT_RE = /^body(?:[.#]|$)/u;
+const HAS_DATE_RE = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}|\d{4}-\d{1,2}-\d{1,2}/iu;
+const NAV_WORDS = ["advertisement", "all rights reserved", "banner", "cookie", "comments", "copyright", "follow me", "follow us", "footer", "header", "homepage", "login", "menu", "more articles", "more like this", "most read", "nav", "navigation", "newsletter", "popular", "privacy", "recommended", "register", "related", "responses", "share", "sidebar", "sign in", "sign up", "signup", "social", "sponsored", "subscribe", "terms", "trending"];
+const NAV_PATS = NAV_WORDS.map((w) => new RegExp(`\\b${w.replace(/\s+/g, "\\s+")}\\b`, "i"));
+const NAV_ANY_RE = new RegExp(`\\b(?:${NAV_WORDS.map((w) => w.replace(/\s+/g, "\\s+")).join("|")})\\b`, "i");
+const SOCIAL_RE = /linkedin\.com\/(?:in|company)\/|twitter\.com\/(?!intent\b)\w|x\.com\/(?!intent\b)\w|facebook\.com\/(?!share\b)\w|instagram\.com\/\w|threads\.net\/\w|mastodon\.\w/i;
+const NON_CONTENT_FEATS = ["advert", "ad-", "ads", "banner", "cookie", "copyright", "footer", "header", "homepage", "menu", "nav", "newsletter", "popular", "privacy", "recommended", "related", "rights", "sidebar", "social", "sponsored", "subscribe", "terms", "trending", "widget"];
+const REDDIT_COLLAPSED_RE = /(?:load|view|show)\s+more|more comments|continue this thread|查看更多|加载更多|展开/u;
 
-const minimumReadableScore = 80;
-const minimumReadableBlockScore = 50;
-const readableSiblingContainerSelector = "main,[role='main'],#content,.content,.docs-content,.doc-content,.markdown-body";
+const TAG_CACHE = new Map<string, string>();
+const ltag = (el: Element): string => { const r = el.tagName; let v = TAG_CACHE.get(r); if (v === undefined) TAG_CACHE.set(r, (v = r.toLowerCase())); return v; };
+const normWs = (t: string): string => t.replace(/\s+/g, " ").trim();
+const normMd = (m: string): string => m.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+const isJsWs = (c: number): boolean => c <= 0x20 ? c === 0x20 || (c >= 0x09 && c <= 0x0d) : c >= 0xa0 && (c === 0xa0 || c === 0x3000 || c === 0xfeff || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x1680);
+const countNonWs = (t: string): number => { let n = 0; for (let i = 0; i < t.length; i += 1) if (!isJsWs(t.charCodeAt(i))) n += 1; return n; };
+const normLen = (t: string): number => { let len = 0, ws = true, pend = false; for (let i = 0; i < t.length; i += 1) { if (isJsWs(t.charCodeAt(i))) { if (!ws) pend = true; ws = true; } else { if (pend) { len += 1; pend = false; } len += 1; ws = false; } } return len; };
+const asciiLow = (v: string): string => /[A-Z]/.test(v) ? v.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32)) : v;
 
-export async function extractReadableDocument(doc: Document, url: string): Promise<SourcePayload> {
-  return (await extractReadableDocumentWithDiagnostics(doc, url)).payload;
+function hasClsWord(cls: string, word: string): boolean {
+  if (!cls) return false;
+  if (cls === word) return true;
+  for (let p = cls.indexOf(word); p >= 0; p = cls.indexOf(word, p + 1)) {
+    if ((p === 0 || cls.charCodeAt(p - 1) <= 32) && (p + word.length === cls.length || cls.charCodeAt(p + word.length) <= 32)) return true;
+  }
+  return false;
 }
 
-
-/**
- * 检查文档是否为 dashboard(数据可视化页):含 ≥2 图表 + ≥6 heading。
- * 判定基于 DOM 结构,不依赖 diagnostics(避免 ratio 问题,见 implement.md 切片3/4 debug)。
- */
-export function isDashboardDocument(doc: Document): boolean {
-  const chartCount = doc.querySelectorAll("canvas,svg").length;
-  if (chartCount < DASHBOARD_MIN_CHART_COUNT) return false;
-  const headingCount = doc.querySelectorAll(HEADING_SELECTOR).length;
-  if (headingCount < DASHBOARD_MIN_HEADING_COUNT) return false;
-  return true;
-}
-export function diagnoseReadableDocument(doc: Document, url: string): ReadableExtractionDiagnostics {
-  return extractReadableDocumentWithDiagnosticsSync(doc, url).diagnostics;
+function hasAnyClsWord(cls: string, set: Set<string>): boolean {
+  for (let s = 0, len = cls.length; s < len; ) {
+    while (s < len && cls.charCodeAt(s) <= 32) s += 1;
+    let e = s;
+    while (e < len && cls.charCodeAt(e) > 32) e += 1;
+    if (e > s && set.has(cls.slice(s, e))) return true;
+    s = e + 1;
+  }
+  return false;
 }
 
-/**
- * Async 版本：含 Readability fallback
- */
-async function extractReadableDocumentWithDiagnostics(doc: Document, url: string): Promise<{ payload: SourcePayload; diagnostics: ReadableExtractionDiagnostics }> {
-  // Google Docs 文档页正文在 canvas 上，DOM 抽取只能拿到界面文案（见 googleDocsDocument.ts）
-  const googleDocsResult = await extractGoogleDocsDocument(doc, url);
-  if (googleDocsResult) return googleDocsResult;
+interface DomSnap {
+  root: Element; elements: Element[]; index: Map<Element, number>;
+  parentOf: Int32Array; span: Uint32Array; flags: Uint16Array;
+  tag: string[]; cls: string[]; id: string[]; role: string[]; ariaHidden: string[]; ariaLabel: string[];
+  pCnt: Uint32Array; liCnt: Uint32Array; hCnt: Uint32Array; imgCnt: Uint32Array; tabCnt: Uint32Array; aCnt: Uint32Array; listCnt: Uint32Array;
+  nonWs: Float64Array; textLen: Float64Array; aTextLen: Float64Array; aNormLen: Float64Array;
+  alive: Uint8Array; hasDeadDesc: Uint8Array;
+  bodyTextLen: number; chartCnt: number; headingTot: number; removedInLink: boolean; hasShadow: boolean; dashSvgTexts: string[];
+}
 
-  // 复用 sync 版本获取初始结果
-  const syncResult = extractReadableDocumentWithDiagnosticsSync(doc, url);
+function buildVirtualSnap(root: Element): DomSnap {
+  const els: Element[] = [], pList: number[] = [], spList: number[] = [], fList: number[] = [];
+  const tags: string[] = [], clss: string[] = [], ids: string[] = [], roles: string[] = [], ah: string[] = [], al: string[] = [];
+  const ownNws: number[] = [], ownTl: number[] = [], ownAN: number[] = [], index = new Map<Element, number>();
+  let bodyAcc = 0, chartCnt = 0, headingTot = 0, hasShadow = false;
 
-  // Readability fallback：只走通用 scoring 路径，平台特定路径不触发
-  const payloadText = syncResult.payload.text;
-  const selectedRoot = syncResult.diagnostics.selectedRoot;
-  const candidateCount = syncResult.diagnostics.candidateCount;
-  const bodyTextLength = syncResult.diagnostics.bodyTextLength;
-  if (
-    selectedRoot === "body" &&
-    candidateCount === 0 &&
-    bodyTextLength > payloadText.length + 500
-  ) {
-    const readabilityResult = await tryReadabilityFallback(doc, url);
-    if (readabilityResult) {
-      const readabilityPayload: SourcePayload = {
-        url,
-        title: readabilityResult.title,
-        ...buildSourceMetadata(doc, url),
-        sourceKind: "page-readable",
-        text: readabilityResult.text,
-        sourceMarkdown: readabilityResult.text,
-        sourceText: markdownToPlainText(readabilityResult.text),
-        capturedAt: Date.now()
-      };
-      const fallbackDiagnostics: ReadableExtractionDiagnostics = {
-        ...syncResult.diagnostics,
-        selectedRoot: "@mozilla/readability (fallback)",
-        selectedTextLength: readabilityResult.text.length,
-        lowConfidence: false,
-        lowConfidenceDetail: undefined
-      };
-      return {
-        payload: withReadableDiagnostics(readabilityPayload, fallbackDiagnostics),
-        diagnostics: fallbackDiagnostics
-      };
+  for (let c = root.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) { const l = normLen(c.nodeValue ?? ""); if (l > 0) bodyAcc += bodyAcc > 0 ? l + 1 : l; }
+
+  const visit = (el: Element, pIdx: number, inPre: boolean, inLnk: boolean, inSkip: boolean): void => {
+    const idx = els.length;
+    els.push(el); index.set(el, idx); pList.push(pIdx); spList.push(1);
+    if (!hasShadow && (el as Element & { shadowRoot?: ShadowRoot }).shadowRoot?.childNodes?.length) hasShadow = true;
+    const tag = ltag(el), cls = el.getAttribute("class") ?? "", id = el.getAttribute("id") ?? "", role = el.getAttribute("role") ?? "";
+    tags.push(tag); clss.push(cls); ids.push(id); roles.push(role);
+    ah.push(el.getAttribute("aria-hidden") ?? ""); al.push(el.getAttribute("aria-label") ?? "");
+    const pre = inPre || PRE_CODE_TAGS.has(tag), lnk = inLnk || tag === "a", skip = inSkip || SKIP_BODY_TAGS.has(tag);
+    let fl = (el.hasAttribute("open") ? FL_OPEN : 0) | (el.hasAttribute("hidden") ? FL_HIDDEN : 0) | (el.hasAttribute("style") ? FL_STYLE : 0) |
+      (tag === "main" || tag === "article" || role === "main" ? FL_MAIN : 0) | (pre ? FL_PRECODE : 0) | (lnk ? FL_IN_LINK : 0);
+    if (tag.length === 2 && HEADING_TAGS.has(tag)) {
+      headingTot += 1;
+      const ht = normWs(el.textContent ?? "").toLowerCase();
+      if (ht && NAV_ANY_RE.test(ht)) fl |= FL_IND_HEAD;
+    } else if (tag === "canvas") chartCnt += 1;
+    else if (tag === "svg" && chartCnt < 2 && isChartSvg(el)) chartCnt += 1;
+    else if (tag === "a" && SOCIAL_RE.test(asciiLow(el.getAttribute("href") ?? ""))) fl |= FL_SOCIAL;
+    fList.push(fl); ownNws.push(0); ownTl.push(0);
+    ownAN.push(tag === "a" ? normLen(el.textContent ?? "") : 0);
+
+    let nws = 0, tl = 0;
+    for (let c = el.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        const t = c.nodeValue ?? "";
+        if (!t) continue;
+        tl += t.length; nws += countNonWs(t);
+        if (!skip) { const nl = normLen(t); if (nl > 0) bodyAcc += bodyAcc > 0 ? nl + 1 : nl; }
+      } else if (c.nodeType === 1) visit(c as Element, idx, pre, lnk, skip);
     }
-  }
+    ownNws[idx] = nws; ownTl[idx] = tl; spList[idx] = els.length - idx;
+  };
+  for (let c = root.firstElementChild; c; c = c.nextElementSibling) visit(c, -1, false, false, false);
 
-  return syncResult;
+  const n = els.length, parentOf = Int32Array.from(pList), span = Uint32Array.from(spList), flags = Uint16Array.from(fList);
+  const pCnt = new Uint32Array(n), liCnt = new Uint32Array(n), hCnt = new Uint32Array(n), imgCnt = new Uint32Array(n), tabCnt = new Uint32Array(n), aCnt = new Uint32Array(n), listCnt = new Uint32Array(n);
+  const nonWs = Float64Array.from(ownNws), textLen = Float64Array.from(ownTl), aTextLen = new Float64Array(n), aNormLen = Float64Array.from(ownAN);
+  const alive = new Uint8Array(n).fill(1), hasDeadDesc = new Uint8Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const t = tags[i];
+    if (t === "p") pCnt[i] = 1; else if (t === "li") liCnt[i] = 1; else if (t === "img") imgCnt[i] = 1;
+    else if (t === "table") tabCnt[i] = 1; else if (t === "a") aCnt[i] = 1; else if (t === "ul" || t === "ol") listCnt[i] = 1;
+    else if (t.length === 2 && HEADING_TAGS.has(t)) hCnt[i] = 1;
+  }
+  for (let i = n - 1; i >= 0; i -= 1) {
+    if (tags[i] === "a") aTextLen[i] += textLen[i];
+    const p = parentOf[i];
+    if (p < 0) continue;
+    nonWs[p] += nonWs[i]; textLen[p] += textLen[i]; pCnt[p] += pCnt[i]; liCnt[p] += liCnt[i]; hCnt[p] += hCnt[i];
+    imgCnt[p] += imgCnt[i]; tabCnt[p] += tabCnt[i]; aCnt[p] += aCnt[i]; listCnt[p] += listCnt[i];
+    aTextLen[p] += aTextLen[i]; aNormLen[p] += aNormLen[i];
+    flags[p] |= (flags[i] & (FL_MAIN | FL_MEDIA | FL_IMGPIC | FL_SOCIAL | FL_IND_HEAD)) | (MEDIA_TAGS.has(tags[i]) ? FL_MEDIA : 0) | (IMG_TAGS.has(tags[i]) ? FL_IMGPIC : 0);
+  }
+  return { root, elements: els, index, parentOf, span, flags, tag: tags, cls: clss, id: ids, role: roles, ariaHidden: ah, ariaLabel: al, pCnt, liCnt, hCnt, imgCnt, tabCnt, aCnt, listCnt, nonWs, textLen, aTextLen, aNormLen, alive, hasDeadDesc, bodyTextLen: bodyAcc, chartCnt, headingTot, removedInLink: false, hasShadow, dashSvgTexts: [] };
 }
 
-/**
- * Google Docs 文档页：正文由 canvas 渲染，DOM 里只有界面文案，
- * 因此改走导出接口取纯文本全文；取不到返回 undefined，交回通用 DOM 抽取。
- */
-async function extractGoogleDocsDocument(
-  doc: Document,
-  url: string
-): Promise<{ payload: SourcePayload; diagnostics: ReadableExtractionDiagnostics } | undefined> {
-  const exported = await fetchGoogleDocsDocumentText(url, doc.title ?? "");
-  if (!exported) return undefined;
-
-  const payload: SourcePayload = {
-    url,
-    title: exported.title,
-    ...buildSourceMetadata(doc, url),
-    sourceKind: "page-readable",
-    text: exported.text,
-    sourceMarkdown: exported.text,
-    sourceText: exported.text,
-    capturedAt: Date.now()
-  };
-  const diagnostics = platformDiagnostics(doc, payload, "google-docs", [
-    { label: "页面类型", value: "google-docs" },
-    { label: "获取方式", value: "导出接口 export?format=txt" }
-  ]);
-  return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
+function vRemove(s: DomSnap, i: number): void {
+  if (!s.alive[i]) return;
+  for (let k = i, end = i + s.span[i]; k < end; k += 1) s.alive[k] = 0;
+  if (s.flags[i] & FL_IN_LINK) s.removedInLink = true;
+  const dn = s.nonWs[i], dt = s.textLen[i], dp = s.pCnt[i], dl = s.liCnt[i], dh = s.hCnt[i], di = s.imgCnt[i], dtab = s.tabCnt[i], da = s.aCnt[i], dli = s.listCnt[i], dat = s.aTextLen[i], dan = s.aNormLen[i];
+  for (let p = s.parentOf[i]; p >= 0; p = s.parentOf[p]) {
+    s.hasDeadDesc[p] = 1; s.nonWs[p] = Math.max(0, s.nonWs[p] - dn); s.textLen[p] = Math.max(0, s.textLen[p] - dt);
+    s.pCnt[p] = Math.max(0, s.pCnt[p] - dp); s.liCnt[p] = Math.max(0, s.liCnt[p] - dl); s.hCnt[p] = Math.max(0, s.hCnt[p] - dh);
+    s.imgCnt[p] = Math.max(0, s.imgCnt[p] - di); s.tabCnt[p] = Math.max(0, s.tabCnt[p] - dtab); s.aCnt[p] = Math.max(0, s.aCnt[p] - da);
+    s.listCnt[p] = Math.max(0, s.listCnt[p] - dli); s.aTextLen[p] = Math.max(0, s.aTextLen[p] - dat); s.aNormLen[p] = Math.max(0, s.aNormLen[p] - dan);
+  }
 }
 
-function extractReadableDocumentWithDiagnosticsSync(doc: Document, url: string): { payload: SourcePayload; diagnostics: ReadableExtractionDiagnostics } {
-  const githubPage = extractGitHubPage(doc, url);
-  if (githubPage) {
-    const sourceText = markdownToPlainText(githubPage.text);
-    const payload: SourcePayload = {
-      url,
-      title: githubPage.title,
-      ...buildSourceMetadata(doc, url),
-      sourceKind: "page-readable",
-      text: githubPage.text,
-      sourceMarkdown: githubPage.text,
-      sourceText,
-      capturedAt: Date.now()
-    };
-    const diagnostics = platformDiagnostics(doc, payload, "github", githubPage.facts);
-    return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
-  }
+function bpMask(s: DomSnap, i: number): number {
+  const t = s.tag[i], c = s.cls[i], id = s.id[i], r = s.role[i];
+  let m = 0;
+  if (t === "script" || t === "style" || t === "noscript") m |= 1;
+  if (t === "svg" || t === "canvas" || t === "iframe") m |= 2;
+  if (t === "nav" || r === "navigation") m |= 4;
+  if (t === "footer") m |= 8;
+  if (t === "aside" || r === "complementary" || c.includes("sidebar") || id.includes("sidebar")) m |= 16;
+  if (t === "form") m |= 32;
+  if (t === "button") m |= 64;
+  if (s.ariaHidden[i] === "true" || (s.flags[i] & FL_HIDDEN)) m |= 128;
+  if (c.includes("comment") || id.includes("comment")) m |= 256;
+  if (c.startsWith("ad-") || c.includes(" ad-") || id.startsWith("ad-") || c.includes("advert") || id.includes("advert") || c.includes("sponsor") || id.includes("sponsor")) m |= 512;
+  if (c.includes("newsletter") || id.includes("newsletter")) m |= 1024;
+  if (c.includes("menu") || id.includes("menu")) m |= 2048;
+  if (c.includes("recommend") || id.includes("recommend")) m |= 4096;
+  if (c.includes("related") || id.includes("related")) m |= 8192;
+  if ((c.includes("share") && (hasClsWord(c, "share") || hasClsWord(c, "share-tools") || hasClsWord(c, "share-buttons") || hasClsWord(c, "social-share") || c.startsWith("share-") || c.includes(" share-"))) ||
+    asciiLow(s.ariaLabel[i]).includes("share") || s.ariaLabel[i].includes("\u5206\u4eab")) m |= 16384;
+  return m;
+}
 
-  const redditPage = extractRedditPage(doc, url);
-  if (redditPage) {
-    const sourceText = markdownToPlainText(redditPage.text);
-    const payload: SourcePayload = {
-      url,
-      title: redditPage.title,
-      ...buildSourceMetadata(doc, url),
-      sourceKind: "page-readable",
-      text: redditPage.text,
-      sourceMarkdown: redditPage.text,
-      sourceText,
-      capturedAt: Date.now()
-    };
-    const diagnostics = platformDiagnostics(doc, payload, "reddit", redditPage.facts);
-    return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
-  }
-
-  const discourseTopic = extractDiscourseTopic(doc, url);
-  if (discourseTopic) {
-    const sourceText = markdownToPlainText(discourseTopic.text);
-    const payload: SourcePayload = {
-      url,
-      title: discourseTopic.title,
-      ...buildSourceMetadata(doc, url),
-      sourceKind: "page-readable",
-      text: discourseTopic.text,
-      sourceMarkdown: discourseTopic.text,
-      sourceText,
-      capturedAt: Date.now()
-    };
-    const diagnostics = platformDiagnostics(doc, payload, "discourse", discourseTopic.facts);
-    return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
-  }
-
-  const xPostThread = extractXPostThread(doc, url);
-  if (xPostThread) {
-    const sourceText = markdownToPlainText(xPostThread.text);
-    const payload: SourcePayload = {
-      url,
-      title: xPostThread.title,
-      ...buildSourceMetadata(doc, url),
-      sourceKind: "page-readable",
-      text: xPostThread.text,
-      sourceMarkdown: xPostThread.text,
-      sourceText,
-      capturedAt: Date.now()
-    };
-    const diagnostics = platformDiagnostics(doc, payload, "x-thread", xPostThread.facts);
-    return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
-  }
-
-  const steamWorkshopPage = extractSteamWorkshopPage(doc, url);
-  if (steamWorkshopPage) {
-    const sourceText = markdownToPlainText(steamWorkshopPage.text);
-    const payload: SourcePayload = {
-      url,
-      title: steamWorkshopPage.title,
-      ...buildSourceMetadata(doc, url),
-      sourceKind: "page-readable",
-      text: steamWorkshopPage.text,
-      sourceMarkdown: steamWorkshopPage.text,
-      sourceText,
-      capturedAt: Date.now()
-    };
-    const diagnostics = platformDiagnostics(doc, payload, "steam-workshop", steamWorkshopPage.facts);
-    return { payload: withReadableDiagnostics(payload, diagnostics), diagnostics };
-  }
-
-  const clone = doc.cloneNode(true) as Document;
-  flattenShadowRoots(doc, clone);
-  const dashboard = isDashboardDocument(clone);
-  const removedNodeCounts = removeBoilerplate(clone, dashboard);
-  removeNavBlocksByText(clone);
-  const scoreCache: ScoreCache = new Map();
-
-  const selection = selectReadableContent(clone, scoreCache);
-  // Dashboard: SVG <text> 数据文本已转为 p.dashboard-svg-text,但短文本低于 scoring 阈值,
-  // 故 dashboard 时强制并入 blocks,不依赖 scoring 选中(不退化:仅 dashboard 命中时)
-  const dashboardSvgTextBlocks = dashboard
-    ? Array.from(clone.querySelectorAll("p.dashboard-svg-text"))
-    : [];
-  const text = normalizeMarkdown([...selection.blocks, ...dashboardSvgTextBlocks].map(nodeToMarkdown).join("\n\n"));
-  const title = selection.mergedBlockCount > 1
-    ? normalizeWhitespace(clone.title ?? "") || findTitle(selection.root, clone, url)
-    : findTitle(selection.root, clone, url);
-
-  // schema.org / JSON-LD 权威正文兜底：DOM 评分从 feed/列表页选错元素或提取过短时，
-  // 若 JSON-LD 提供的 articleBody/text 显著更长（>1.5x），采用它作正文。
-  // 移植自 defuddle `_getSchemaText`（defuddle.js），task defuddle-schema-org。
-  const schemaArticle = extractSchemaOrgArticle(doc);
-  const schemaText = schemaArticle?.text ?? "";
-  const schemaWordCount = countWords(schemaText);
-  const domWordCount = countWords(text);
-  const useSchema = schemaWordCount > domWordCount * 1.5 && schemaWordCount >= 10;
-  const effectiveText = useSchema ? schemaText : text;
-  const effectiveTitle = useSchema && schemaArticle && schemaArticle.title ? schemaArticle.title : title;
-  const schemaFacts: SourceExtractionStageFact[] = useSchema
-    ? [{ label: "正文来源", value: "schema.org (JSON-LD)" }]
-    : [];
-
-  const payloadText = effectiveText || normalizeWhitespace(selection.root.textContent ?? "");
-  const sourceMarkdown = effectiveText || payloadText;
-
-  const payload = {
-    url,
-    title: effectiveTitle,
-    ...buildSourceMetadata(doc, url),
-    sourceKind: "page-readable" as const,
-    text: payloadText,
-    sourceMarkdown,
-    sourceText: markdownToPlainText(sourceMarkdown),
-    capturedAt: Date.now()
-  };
-
-  return {
-    payload: withReadableDiagnostics(payload, {
-      bodyTextLength: safeTextLength(doc.body ?? doc.documentElement),
-      selectedTextLength: normalizeWhitespace(payloadText).length,
-      selectedRoot: describeElement(selection.root),
-      candidateCount: selection.candidates.length,
-      candidates: selection.candidates,
-      removedNodeCounts,
-      mergedBlockCount: selection.mergedBlockCount,
-      ...(schemaFacts.length ? { facts: schemaFacts } : {})
-    }),
-    diagnostics: {
-      bodyTextLength: safeTextLength(doc.body ?? doc.documentElement),
-      selectedTextLength: normalizeWhitespace(payloadText).length,
-      selectedRoot: describeElement(selection.root),
-      candidateCount: selection.candidates.length,
-      candidates: selection.candidates,
-      removedNodeCounts,
-      mergedBlockCount: selection.mergedBlockCount,
-      ...(schemaFacts.length ? { facts: schemaFacts } : {})
+function readAliveText(el: Element, snap: DomSnap, directOnly = false): string {
+  const idx = snap.index.get(el);
+  if (idx !== undefined && !snap.alive[idx]) return "";
+  if (!directOnly && idx !== undefined && !snap.hasDeadDesc[idx]) return el.textContent ?? "";
+  let out = "";
+  const walk = (node: Node): void => {
+    for (let c = node.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) out += c.nodeValue ?? "";
+      else if (c.nodeType === 1) {
+        const ci = snap.index.get(c as Element);
+        if (ci !== undefined && !snap.alive[ci]) continue;
+        if (!directOnly && ci !== undefined && !snap.hasDeadDesc[ci]) out += c.textContent ?? "";
+        else walk(c);
+      }
     }
   };
+  walk(el);
+  return out;
 }
 
-function withReadableDiagnostics(payload: SourcePayload, diagnostics: ReadableExtractionDiagnostics): SourcePayload {
-  return {
-    ...payload,
-    extractionDiagnostics: buildReadableSourceDiagnostics(diagnostics)
-  };
-}
-
-function buildReadableSourceDiagnostics(diagnostics: ReadableExtractionDiagnostics): SourceExtractionDiagnostics {
-  const lowConfidence = diagnostics.lowConfidence ?? isLowConfidenceReadableDiagnostics(diagnostics);
-  const removed = Object.entries(diagnostics.removedNodeCounts)
-    .filter(([, count]) => count > 0)
-    .map(([key, count]) => `${key}:${count}`)
-    .join(", ");
-  return {
-    lowConfidence,
-    stages: [
-      {
-        id: "readable",
-        status: lowConfidence ? "warning" : "success",
-        label: "正文抽取",
-        detail: lowConfidence ? diagnostics.lowConfidenceDetail ?? "正文选择置信度偏低，可展开检查来源。" : "已抽取清洗后的正文。",
-        facts: [
-          { label: "选中区域", value: diagnostics.selectedRoot },
-          { label: "正文长度", value: String(diagnostics.selectedTextLength) },
-          { label: "页面文本", value: String(diagnostics.bodyTextLength) },
-          { label: "候选数", value: String(diagnostics.candidateCount) },
-          { label: "合并块数", value: String(diagnostics.mergedBlockCount) },
-          ...(diagnostics.facts ?? []),
-          ...(removed ? [{ label: "清理节点", value: removed }] : [])
-        ]
-      },
-      {
-        id: "truncation",
-        status: "success",
-        label: "截断",
-        detail: "正文抽取阶段未截断来源文本。"
+function removeBoilerplateVirtual(snap: DomSnap, head: HTMLHeadElement | null): { counts: Record<BoilerplateGroupKey, number>; isDashboard: boolean } {
+  const counts = Object.fromEntries(BP_KEYS.map((k) => [k, 0])) as Record<BoilerplateGroupKey, number>;
+  counts.modal = 0;
+  if (head?.children.length) {
+    const walkH = (el: Element) => {
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        const t = ltag(c);
+        if (t === "dialog" && !c.hasAttribute("open")) counts.modal += 1;
+        else if (t === "script" || t === "style" || t === "noscript") counts.script += 1;
+        else if (t === "svg" || t === "canvas" || t === "iframe") counts.embedded += 1;
+        else if (c.hasAttribute("hidden") || c.getAttribute("aria-hidden") === "true") counts.hidden += 1;
+        else if (c.hasAttribute("style")) { const st = (c.getAttribute("style") ?? "").toLowerCase().replace(/\s+/g, ""); if (st.includes("display:none") || st.includes("visibility:hidden")) counts.hidden += 1; }
+        if (c.firstElementChild) walkH(c);
       }
-    ]
-  };
-}
-
-// 选中根退回 body 说明评分没找到正文容器。此时只有抽取量占页面文本极小比例才判低置信。
-// 挑选条件：既有的「候选数 === 0」被兜底选根架空（对每个 section/div 都会 push 候选），
-// 而「selectedRoot === "body"」也命不中——selectedRoot 是 describeElement() 的描述串，
-// 带类名的 body 形如 "body.docs-gm.docsCommonWiz…"。两个条件同时失效，才让只剩界面残留的
-// 页面仍报「抽取成功」（google-docs 事故：109/826686）。
-const LOW_CONFIDENCE_MIN_PAGE_TEXT = 1000;
-const LOW_CONFIDENCE_MAX_SELECTED_RATIO = 0.05;
-const BODY_ROOT_SELECTION_REGEX = /^body(?:[.#]|$)/u;
-
-function isLowConfidenceReadableDiagnostics(diagnostics: ReadableExtractionDiagnostics): boolean {
-  if (!BODY_ROOT_SELECTION_REGEX.test(diagnostics.selectedRoot)) return false;
-  const pageTextLength = diagnostics.bodyTextLength;
-  return pageTextLength >= LOW_CONFIDENCE_MIN_PAGE_TEXT &&
-    diagnostics.selectedTextLength < pageTextLength * LOW_CONFIDENCE_MAX_SELECTED_RATIO;
-}
-
-/**
- * @mozilla/readability 兜底抽取：自研 scoring 低置信度时使用
- */
-async function tryReadabilityFallback(
-  doc: Document,
-  url: string
-): Promise<{ title: string; text: string } | undefined> {
-  try {
-    const { Readability } = await import("@mozilla/readability");
-    const reader = new Readability(doc.cloneNode(true) as Document);
-    const result = reader.parse();
-    if (!result || !result.textContent?.trim()) return undefined;
-    const text = normalizeMarkdown(result.textContent);
-    if (text.length < 50) return undefined;
-    return {
-      title: result.title?.trim() || findTitleFallback(doc, url),
-      text
     };
-  } catch {
-    return undefined;
+    walkH(head);
   }
-}
-
-function findTitleFallback(doc: Document, url: string): string {
-  const titleEl = doc.querySelector("title");
-  return normalizeWhitespace(titleEl?.textContent ?? "") || new URL(url).hostname;
-}
-type GitHubSubtype =
-  | "github-readme"
-  | "github-blob"
-  | "github-issue"
-  | "github-pr"
-  | "github-discussion"
-  | "github-wiki"
-  | "github-release"
-  | "github-markdown";
-
-function extractGitHubPage(doc: Document, url: string): { title: string; text: string; facts: SourceExtractionStageFact[] } | undefined {
-  const pageUrl = new URL(url || doc.URL || "https://example.com");
-  if (!isGitHubHostname(pageUrl.hostname)) return undefined;
-
-  const subtype = classifyGitHubSubtype(doc, pageUrl);
-  const markdownBodies = findGitHubMarkdownBodies(doc);
-  if (!markdownBodies.length) return undefined;
-
-  const selectedBodies = selectGitHubMarkdownBodies(doc, subtype, markdownBodies);
-  if (!selectedBodies.length) return undefined;
-
-  const title = findGitHubTitle(doc, selectedBodies[0], pageUrl, subtype);
-  const blocks = selectedBodies
-    .map((body, index) => formatGitHubMarkdownBody(body, index, selectedBodies.length))
-    .filter(Boolean);
-  if (!blocks.length) return undefined;
-
-  const text = normalizeMarkdown(selectedBodies.length === 1 && startsWithMarkdownHeading(blocks[0])
-    ? blocks[0]
-    : [`# ${title}`, ...blocks].join("\n\n"));
-
-  return {
-    title,
-    text,
-    facts: [
-      { label: "页面类型", value: subtype },
-      { label: "已加载 Markdown", value: String(markdownBodies.length) },
-      { label: "已选 Markdown", value: String(selectedBodies.length) }
-    ]
-  };
-}
-
-function isGitHubHostname(hostname: string): boolean {
-  return hostname === "github.com" || hostname.endsWith(".github.com");
-}
-
-function classifyGitHubSubtype(doc: Document, url: URL): GitHubSubtype {
-  const path = url.pathname;
-  if (/\/issues\/\d+(?:\/|$)/i.test(path)) return "github-issue";
-  if (/\/pull\/\d+(?:\/|$)/i.test(path)) return "github-pr";
-  if (/\/discussions\/\d+(?:\/|$)/i.test(path)) return "github-discussion";
-  if (/\/wiki(?:\/|$)/i.test(path)) return "github-wiki";
-  if (/\/releases(?:\/tag\/|\/|$)/i.test(path)) return "github-release";
-  if (/\/blob\//i.test(path)) return "github-blob";
-  if (doc.querySelector("article.markdown-body, .markdown-body.entry-content")) return "github-readme";
-  return "github-markdown";
-}
-
-function findGitHubMarkdownBodies(doc: Document): Element[] {
-  return Array.from(doc.querySelectorAll(".markdown-body"))
-    .filter((body) => !body.closest("template,[hidden],[aria-hidden='true']"))
-    .filter((body) => normalizeWhitespace(body.textContent ?? "").length > 0);
-}
-
-function selectGitHubMarkdownBodies(doc: Document, subtype: GitHubSubtype, markdownBodies: Element[]): Element[] {
-  const subtypeBodies = findGitHubSubtypeBodies(doc, subtype).filter((body) => markdownBodies.includes(body));
-  const bodies = subtypeBodies.length ? subtypeBodies : markdownBodies;
-  return bodies.filter((body) => !isGitHubDiffOnlyMarkdownBody(body));
-}
-
-function findGitHubSubtypeBodies(doc: Document, subtype: GitHubSubtype): Element[] {
-  if (subtype === "github-wiki") {
-    return Array.from(doc.querySelectorAll("#wiki-body .markdown-body, .wiki-body .markdown-body"));
+  const n = snap.elements.length, masks = new Uint16Array(n), maskCache = new Map<string, number>();
+  let present = 0, hasDialog = false, hasStyle = false, hasHead = false;
+  for (let i = 0; i < n; i += 1) {
+    const t = snap.tag[i], fl = snap.flags[i];
+    if (t === "dialog" && !(fl & FL_OPEN)) hasDialog = true;
+    if (fl & FL_STYLE) hasStyle = true;
+    if (t.length === 2 && HEADING_TAGS.has(t)) hasHead = true;
+    const key = `${t}|${snap.cls[i]}|${snap.id[i]}|${snap.role[i]}|${snap.ariaHidden[i]}|${snap.ariaLabel[i]}|${fl & FL_HIDDEN}`;
+    let m = maskCache.get(key);
+    if (m === undefined) maskCache.set(key, (m = bpMask(snap, i)));
+    masks[i] = m; present |= m;
   }
-
-  if (subtype === "github-release") {
-    return Array.from(doc.querySelectorAll(".release-entry .markdown-body, [data-testid='release-body'], .markdown-body"));
+  const isDashboard = snap.chartCnt >= 2 && snap.headingTot >= 6;
+  if (hasDialog) for (let i = 0; i < n; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    if (snap.tag[i] === "dialog" && !(snap.flags[i] & FL_OPEN)) { counts.modal += 1; vRemove(snap, i); i += snap.span[i] - 1; }
   }
-
-  if (subtype === "github-readme" || subtype === "github-blob") {
-    return Array.from(doc.querySelectorAll("article.markdown-body, .markdown-body.entry-content, .Box-body .markdown-body"));
-  }
-
-  return Array.from(doc.querySelectorAll(".js-discussion .markdown-body, #discussion_bucket .markdown-body, .discussion-thread .markdown-body, .timeline-comment .markdown-body, .review-comment .markdown-body, .markdown-body"));
-}
-
-function isGitHubDiffOnlyMarkdownBody(body: Element): boolean {
-  if (body.closest(".timeline-comment,.review-comment,.discussion-comment")) return false;
-  return Boolean(body.closest(".file,.js-file,.blob-wrapper,.blob-code,.js-diff-progressive-container,[data-testid='diff-file']"));
-}
-
-function findGitHubTitle(doc: Document, firstBody: Element, url: URL, subtype: GitHubSubtype): string {
-  const markdownH1 = normalizeWhitespace(firstBody.querySelector("h1")?.textContent ?? "");
-  const markdownHeading = normalizeWhitespace(firstBody.querySelector("h1, h2")?.textContent ?? "");
-  const docTitle = cleanGitHubDocumentTitle(doc.title ?? "");
-
-  if (subtype === "github-readme") {
-    const repositoryTitle = findGitHubRepositoryTitle(doc) || (!markdownH1 ? findGitHubRepositoryNameFromUrl(url) : "");
-    if (repositoryTitle) return repositoryTitle;
-    if (markdownH1) return markdownH1;
-    if (docTitle) return docTitle;
-    if (markdownHeading) return markdownHeading;
-  }
-
-  if (subtype === "github-blob") {
-    const fileTitle = findGitHubBlobTitle(doc, url) || docTitle;
-    if (fileTitle) return fileTitle;
-    if (markdownH1) return markdownH1;
-    if (markdownHeading) return markdownHeading;
-  }
-
-  const pageHeading = findGitHubPageHeading(doc, firstBody);
-  if (pageHeading) return pageHeading;
-  if (subtype === "github-wiki" && docTitle) return docTitle;
-  if (markdownHeading && subtype === "github-wiki") return markdownHeading;
-  if (docTitle) return docTitle;
-  if (markdownHeading) return markdownHeading;
-
-  return url.hostname;
-}
-
-function findGitHubRepositoryTitle(doc: Document): string {
-  const selectors = [
-    "[data-testid='repository-container-header'] strong[itemprop='name'] a",
-    "[data-testid='repository-container-header'] strong a",
-    "#repository-container-header strong[itemprop='name'] a",
-    "#repository-container-header strong a",
-    "strong[itemprop='name'] a"
-  ];
-
-  for (const selector of selectors) {
-    const title = cleanGitHubRepositoryNameCandidate(doc.querySelector(selector)?.textContent ?? "");
-    if (title) return title;
-  }
-
-  return "";
-}
-
-function findGitHubRepositoryNameFromUrl(url: URL): string {
-  const segments = url.pathname.split("/").map((segment) => decodeURIComponent(segment)).filter(Boolean);
-  if (segments.length < 2) return "";
-  return cleanGitHubRepositoryNameCandidate(segments[1]);
-}
-
-function findGitHubBlobTitle(doc: Document, url: URL): string {
-  const selectors = [
-    "[aria-label='Breadcrumbs'] [aria-current='page']",
-    "[data-testid='breadcrumbs'] [aria-current='page']",
-    ".file-navigation .final-path",
-    ".final-path"
-  ];
-
-  for (const selector of selectors) {
-    const title = normalizeWhitespace(doc.querySelector(selector)?.textContent ?? "");
-    if (title) return title;
-  }
-
-  const segments = url.pathname.split("/").map((segment) => decodeURIComponent(segment)).filter(Boolean);
-  const blobIndex = segments.findIndex((segment) => segment.toLowerCase() === "blob");
-  if (blobIndex >= 0 && segments.length > blobIndex + 2) return normalizeWhitespace(segments.at(-1) ?? "");
-  return "";
-}
-
-function cleanGitHubRepositoryNameCandidate(value: string): string {
-  const normalized = normalizeWhitespace(value).replace(/\s*\/\s*/gu, "/");
-  if (!normalized) return "";
-  return normalized.split("/").filter(Boolean).at(-1) ?? "";
-}
-
-function findGitHubPageHeading(doc: Document, contentBody: Element): string {
-  const heading = doc.querySelector(
-    "bdi.js-issue-title, .js-issue-title, [data-testid='issue-title'], [data-testid='pull-request-title'], h1 bdi, h1"
-  );
-  if (!heading || contentBody.contains(heading)) return "";
-  return normalizeWhitespace(heading.textContent ?? "");
-}
-
-function cleanGitHubDocumentTitle(title: string): string {
-  const normalized = normalizeWhitespace(title);
-  const repositoryMatch = normalized.match(/^GitHub\s+-\s+[^/]+\/([^:]+)(?::\s+.*)?$/iu);
-  if (repositoryMatch?.[1]) return cleanGitHubRepositoryNameCandidate(repositoryMatch[1]);
-  return normalized
-    .replace(/\s+\u00b7\s+.*$/u, "")
-    .replace(/\s+\|\s+GitHub$/iu, "");
-}
-
-function formatGitHubMarkdownBody(body: Element, index: number, total: number): string {
-  const markdown = normalizeMarkdown(nodeToMarkdown(body));
-  if (!markdown) return "";
-  if (total === 1) return markdown;
-
-  return `## ${index === 0 ? "正文" : `评论 #${index}`}\n\n${markdown}`;
-}
-
-function startsWithMarkdownHeading(markdown: string): boolean {
-  return /^#{1,6}\s+\S/u.test(markdown);
-}
-
-function extractRedditPage(doc: Document, url: string): { title: string; text: string; facts: SourceExtractionStageFact[] } | undefined {
-  if (!isRedditPage(url)) return undefined;
-
-  const postNodes = Array.from(doc.querySelectorAll("shreddit-post"));
-  const commentNodes = Array.from(doc.querySelectorAll("shreddit-comment"));
-  const posts = postNodes
-    .map((post, index) => formatRedditPost(post, index + 1))
-    .filter(Boolean);
-  const comments = commentNodes
-    .map((comment, index) => formatRedditComment(comment, index + 1))
-    .filter(Boolean);
-  if (!posts.length && !comments.length) return undefined;
-
-  const collapsedControlCount = countRedditCollapsedControls(doc);
-  const title = findRedditTitle(doc, url);
-  return {
-    title,
-    text: normalizeMarkdown([
-      `# ${title}`,
-      ...posts,
-      ...(comments.length ? ["## 评论", ...comments] : [])
-    ].join("\n\n")),
-    facts: [
-      { label: "页面类型", value: "reddit" },
-      { label: "已加载帖子", value: String(postNodes.length) },
-      { label: "已选帖子", value: String(posts.length) },
-      { label: "已加载评论", value: String(commentNodes.length) },
-      { label: "已选评论", value: String(comments.length) },
-      ...(collapsedControlCount ? [{ label: "折叠入口", value: String(collapsedControlCount) }] : [])
-    ]
-  };
-}
-
-function isRedditPage(url: string): boolean {
-  const hostname = new URL(url).hostname;
-  return hostname === "reddit.com" || hostname.endsWith(".reddit.com");
-}
-
-function findRedditTitle(doc: Document, url: string): string {
-  const isPostPage = isRedditPostPage(url);
-  const firstPost = doc.querySelector("shreddit-post");
-  const postTitle = firstPost ? readRedditPostTitle(firstPost) : "";
-  if (postTitle && isPostPage) return postTitle;
-
-  const docTitle = normalizeWhitespace(doc.title ?? "");
-  if (isPostPage && docTitle) return docTitle;
-
-  const subreddit = firstPost?.getAttribute("subreddit-prefixed-name");
-  if (subreddit) return subreddit;
-
-  const pathSubreddit = new URL(url).pathname.match(/^\/r\/([^/]+)/i)?.[1];
-  if (pathSubreddit) return `r/${decodeURIComponent(pathSubreddit)}`;
-
-  return docTitle || new URL(url).hostname;
-}
-
-function isRedditPostPage(url: string): boolean {
-  return /^\/r\/[^/]+\/comments\/[^/]+/i.test(new URL(url).pathname);
-}
-
-function countRedditCollapsedControls(doc: Document): number {
-  return Array.from(doc.querySelectorAll("button,a,shreddit-comment-tree,shreddit-more-comments"))
-    .filter((node) => /(?:load|view|show)\s+more|more comments|continue this thread|查看更多|加载更多|展开/u.test(normalizeWhitespace(node.textContent ?? "")))
-    .length;
-}
-
-function formatRedditPost(post: Element, index: number): string {
-  const title = readRedditPostTitle(post);
-  const body = readRedditPostBody(post);
-  if (!title && !body) return "";
-
-  const lines = [`## ${title || `Post ${index}`}`];
-  const meta = readRedditPostMeta(post);
-  if (meta.length) lines.push(meta.join(" · "));
-  if (body) lines.push("", body);
-  return lines.join("\n");
-}
-
-function readRedditPostTitle(post: Element): string {
-  const explicitTitle = normalizeWhitespace(post.getAttribute("post-title") || post.querySelector("[slot='title']")?.textContent || "");
-  if (explicitTitle) return explicitTitle;
-
-  const heading = Array.from(post.querySelectorAll("h1, h2"))
-    .find((node) => !node.closest("[slot='text-body'], [slot='body'], [slot='comment'], shreddit-post-text-body, .md, .usertext-body"));
-  return normalizeWhitespace(heading?.textContent ?? "");
-}
-
-function readRedditPostMeta(post: Element): string[] {
-  const author = normalizeWhitespace(post.getAttribute("author") || post.querySelector("[slot='authorName']")?.textContent || "");
-  const score = normalizeWhitespace(post.getAttribute("score") || "");
-  const comments = normalizeWhitespace(post.getAttribute("comment-count") || "");
-  const flair = normalizeWhitespace(post.querySelector("[slot='post-flair']")?.textContent || "");
-  const href = normalizeWhitespace(post.getAttribute("content-href") || post.getAttribute("permalink") || "");
-
-  return [
-    author ? `作者：${author.startsWith("u/") ? author : `u/${author}`}` : "",
-    score ? `分数：${score}` : "",
-    comments ? `评论：${comments}` : "",
-    flair ? `标签：${flair}` : "",
-    href ? `链接：${href}` : ""
-  ].filter(Boolean);
-}
-
-function readRedditPostBody(post: Element): string {
-  const body = post.querySelector("[slot='text-body']");
-  if (!body) return "";
-  return normalizeMarkdown(nodeToMarkdown(body));
-}
-
-function formatRedditComment(comment: Element, index: number): string {
-  const body = readRedditCommentBody(comment);
-  if (!body) return "";
-
-  const author = normalizeWhitespace(
-    comment.getAttribute("author") ||
-    comment.querySelector("[slot='authorName'], [slot='author']")?.textContent ||
-    ""
-  );
-  const score = normalizeWhitespace(comment.getAttribute("score") || comment.querySelector("[slot='score']")?.textContent || "");
-  const permalink = normalizeWhitespace(comment.getAttribute("permalink") || comment.getAttribute("content-href") || "");
-  const heading = author ? `### #${index} ${author.startsWith("u/") ? author : `u/${author}`}` : `### #${index}`;
-  const meta = [
-    score ? `分数：${score}` : "",
-    permalink ? `链接：${permalink}` : ""
-  ].filter(Boolean);
-
-  return [heading, meta.join(" · "), "", body].filter((line, lineIndex) => lineIndex === 2 || line).join("\n");
-}
-
-function readRedditCommentBody(comment: Element): string {
-  const body = comment.querySelector("[slot='comment'], [slot='body'], [slot='text-body'], .md, .usertext-body");
-  if (!body) return "";
-  const clone = body.cloneNode(true) as Element;
-  clone.querySelectorAll("shreddit-comment").forEach((nested) => nested.remove());
-  return normalizeMarkdown(nodeToMarkdown(clone));
-}
-
-function extractDiscourseTopic(doc: Document, url: string): { title: string; text: string; facts: SourceExtractionStageFact[] } | undefined {
-  if (!isDiscourseTopicPage(doc, url)) return undefined;
-
-  const postNodes = doc.querySelectorAll("article[id^='post_']").length
-    ? doc.querySelectorAll("article[id^='post_']")
-    : doc.querySelectorAll(".topic-post");
-  const posts = Array.from(postNodes)
-    .map((post, index) => formatDiscoursePost(post, index + 1))
-    .filter(Boolean);
-  if (!posts.length) return undefined;
-
-  const title = findDiscourseTitle(doc, url);
-  return {
-    title,
-    text: normalizeMarkdown([`# ${title}`, ...posts].join("\n\n")),
-    facts: [
-      { label: "页面类型", value: "discourse" },
-      { label: "已加载帖子", value: String(postNodes.length) },
-      { label: "已选帖子", value: String(posts.length) }
-    ]
-  };
-}
-
-function isDiscourseTopicPage(doc: Document, url: string): boolean {
-  const hostname = new URL(url || doc.URL || "https://example.com").hostname;
-  const hasTopicPath = /\/t\//.test(new URL(url || doc.URL || "https://example.com").pathname);
-  return hasTopicPath && Boolean(doc.querySelector("#topic-title, .topic-post .cooked, article[id^='post_'] .cooked")) && (
-    hostname === "linux.do" ||
-    hostname.endsWith(".linux.do") ||
-    Boolean(doc.querySelector("meta[name='generator'][content*='Discourse'], #reply-control, .topic-status-info"))
-  );
-}
-
-function findDiscourseTitle(doc: Document, url: string): string {
-  const title = normalizeWhitespace(
-    doc.querySelector("#topic-title h1 a, #topic-title h1")?.textContent ?? ""
-  );
-  if (title) return title;
-
-  const pageHeading = Array.from(doc.querySelectorAll("h1 .fancy-title, h1"))
-    .find((node) => !node.closest(".cooked,.topic-post,article[id^='post_']"));
-  const pageTitle = normalizeWhitespace(pageHeading?.textContent ?? "");
-  if (pageTitle) return pageTitle;
-
-  const docTitle = normalizeWhitespace(doc.title ?? "");
-  return cleanDiscourseDocumentTitle(docTitle, new URL(url || doc.URL || "https://example.com").hostname) || new URL(url || doc.URL || "https://example.com").hostname;
-}
-
-function cleanDiscourseDocumentTitle(title: string, hostname: string): string {
-  const normalized = normalizeWhitespace(title);
-  const parts = normalized.split(/\s+-\s+/u).map(normalizeWhitespace).filter(Boolean);
-  if (parts.length < 2) return normalized;
-
-  const siteName = parts.at(-1) ?? "";
-  if (!isDiscourseSiteTitle(siteName, hostname)) return normalized;
-
-  const withoutSite = parts.slice(0, -1);
-  if (withoutSite.length > 1) return withoutSite.slice(0, -1).join(" - ");
-  return withoutSite[0] ?? "";
-}
-
-function isDiscourseSiteTitle(title: string, hostname: string): boolean {
-  const normalizedTitle = title.toLocaleLowerCase();
-  const normalizedHostname = hostname.replace(/^www\./iu, "").toLocaleLowerCase();
-  const hostLabel = normalizedHostname.split(".")[0]?.replace(/[-_]+/gu, " ") ?? "";
-  return normalizedTitle === normalizedHostname ||
-    normalizedTitle === hostLabel ||
-    (normalizedHostname === "linux.do" && normalizedTitle === "linux do");
-}
-
-function formatDiscoursePost(post: Element, index: number): string {
-  const cooked = post.querySelector(".cooked");
-  if (!cooked) return "";
-
-  const body = normalizeMarkdown(nodeToMarkdown(cooked));
-  if (!body) return "";
-
-  const author = normalizeWhitespace(
-    post.querySelector("[data-user-card], .topic-meta-data .names .first, .names .first")?.textContent ?? ""
-  );
-  const postId = post.closest("article[id^='post_']")?.id.replace(/^post_/, "") || String(index);
-  const heading = author ? `## #${postId} ${author}` : `## #${postId}`;
-  return `${heading}\n\n${body}`;
-}
-
-function extractXPostThread(doc: Document, url: string): { title: string; text: string; facts: SourceExtractionStageFact[] } | undefined {
-  const pageUrl = new URL(url);
-  if (!isXHostname(pageUrl.hostname) || !pageUrl.pathname.includes("/status/")) return undefined;
-
-  const tweets = findXThreadTweetArticles(doc);
-  const title = findXPostTitle(doc, url) || normalizeWhitespace(doc.title ?? "") || pageUrl.hostname;
-  const posts = tweets
-    .map((tweet, index) => formatXTweet(tweet, index + 1, title))
-    .filter(Boolean);
-  if (!posts.length) return undefined;
-
-  return {
-    title,
-    text: normalizeMarkdown([`# ${title}`, ...posts].join("\n\n")),
-    facts: [
-      { label: "页面类型", value: "x-thread" },
-      { label: "已加载推文", value: String(doc.querySelectorAll("article[data-testid='tweet'] [data-testid='tweetText']").length) },
-      { label: "已选推文", value: String(posts.length) }
-    ]
-  };
-}
-
-function findXThreadTweetArticles(doc: Document): Element[] {
-  const cells = Array.from(doc.querySelectorAll("[data-testid='cellInnerDiv']"));
-  if (cells.length) {
-    const tweets: Element[] = [];
-    for (const cell of cells) {
-      if (isXTimelineBoundaryCell(cell)) break;
-
-      const tweet = findTopLevelXTweetArticle(cell);
-      if (tweet) tweets.push(tweet);
-    }
-
-    if (tweets.length) return tweets;
-  }
-
-  return Array.from(doc.querySelectorAll("article[data-testid='tweet']"))
-    .filter((tweet) => isTopLevelElement(tweet) && Boolean(tweet.querySelector("[data-testid='tweetText']")));
-}
-
-function findTopLevelXTweetArticle(root: Element): Element | undefined {
-  return Array.from(root.querySelectorAll("article[data-testid='tweet']"))
-    .find((tweet) => isTopLevelElement(tweet) && Boolean(tweet.querySelector("[data-testid='tweetText']")));
-}
-
-function isTopLevelElement(element: Element): boolean {
-  const parent = element.parentElement?.closest(element.tagName.toLowerCase());
-  return !parent || !parent.contains(element);
-}
-
-function isXTimelineBoundaryCell(cell: Element): boolean {
-  const heading = normalizeWhitespace(cell.querySelector("h1, h2, h3, [role='heading']")?.textContent ?? "");
-  if (isXRecommendationText(heading)) return true;
-
-  if (cell.querySelector("article[data-testid='tweet']")) return false;
-  return isXRecommendationText(normalizeWhitespace(cell.textContent ?? ""));
-}
-
-function isXRecommendationText(text: string): boolean {
-  return /^(discover more|relevant people|who to follow|what'?s happening|trending|more posts|you might like|发现更多|相关用户|推荐|趋势|正在发生)/iu.test(text);
-}
-
-function formatXTweet(tweet: Element, index: number, threadTitle: string): string {
-  const author = readXTweetAuthor(tweet);
-  const body = readXTweetBody(tweet, index === 1 ? { author, title: threadTitle } : {});
-  if (!body) return "";
-
-  const label = index === 1 ? "推文" : `回复 #${index - 1}`;
-  const heading = index === 1 || !author ? `## ${label}` : `## ${label} ${author}`;
-  return `${heading}\n\n${body}`;
-}
-
-function readXTweetBody(tweet: Element, context: { author?: string; title?: string } = {}): string {
-  const body = tweet.querySelector("[data-testid='tweetText']");
-  if (!body) return "";
-  return normalizeMarkdown(stripLeadingXArticleChrome(nodeToMarkdown(body), context));
-}
-
-function readXTweetAuthor(tweet: Element): string {
-  const userName = tweet.querySelector("[data-testid='User-Name']");
-  if (!userName) return "";
-
-  const texts = Array.from(userName.querySelectorAll("span"))
-    .map((span) => normalizeWhitespace(span.textContent ?? ""))
-    .filter(Boolean)
-    .filter((text, index, all) => all.indexOf(text) === index);
-  const handle = texts.find((text) => text.startsWith("@")) || "";
-  const name = texts.find((text) => !text.startsWith("@") && text !== handle) || "";
-  return [name, handle].filter(Boolean).join(" ");
-}
-
-function removeBoilerplate(doc: Document, isDashboard = false): Record<BoilerplateGroupKey, number> {
-  const counts = Object.fromEntries(boilerplateGroups.map((group) => [group.key, 0])) as Record<BoilerplateGroupKey, number>;
-  // 未打开的原生 <dialog> 由 UA 样式表隐藏（dialog:not([open]) 不匹配 [hidden]
-  // 属性），弹窗内的 main/article 会胜过真实正文容器污染可读根选择
-  // （如 greasyfork 安装提示弹窗）。在组循环之前独立移除，绕过
-  // "含 main/article 的节点保留"保护——弹窗内的语义标签不是页面主内容。
-  const closedDialogs = Array.from(doc.querySelectorAll("dialog:not([open])"));
-  counts.modal = closedDialogs.length;
-  closedDialogs.forEach((node) => node.remove());
-  for (const group of boilerplateGroups) {
-    const nodes = Array.from(doc.querySelectorAll(group.selector));
-    counts[group.key] += nodes.length;
-    nodes.forEach((node) => {
-      // 根节点与 <body> 永不删除：页面自身的 id/class 可能恰好含样板子串
-      // (如微信公众号页 `<body class="… comment_feature …">` 命中 [class*='comment']),
-      // 删掉 body 会让整页内容消失、抽取退回 documentElement 只剩 <head> 文本
-      // (task wechat-article-extract)。
-      if (node === doc.body || node === doc.documentElement) {
-        counts[group.key] -= 1;
-        return;
-      }
-      // Don't remove nodes that ARE or CONTAIN main content areas
-      if (node.matches(MAIN_CONTENT_SELECTOR) || node.querySelector(MAIN_CONTENT_SELECTOR)) {
-        counts[group.key] -= 1;
-        return;
-      }
-      // Protect substantial content: sidebar with multiple paragraphs/headings likely contains docs
-      if (group.key === "sidebar") {
-        const paragraphs = node.querySelectorAll("p").length;
-        const headings = node.querySelectorAll(HEADING_SELECTOR).length;
-        if (paragraphs >= SUBSTANTIAL_CONTENT_MIN_PARAGRAPHS || headings >= SUBSTANTIAL_CONTENT_MIN_HEADINGS) {
-          counts[group.key] -= 1;
-          return;
+  for (const gk of BP_KEYS) {
+    const bit = G_BITS[gk];
+    if ((present & bit) === 0) continue;
+    const batch: number[] = [];
+    for (let i = 0; i < n; i += 1) {
+      if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+      if ((masks[i] & bit) === 0 || (snap.flags[i] & FL_MAIN)) continue;
+      if (gk === "sidebar" && (snap.pCnt[i] >= 2 || snap.hCnt[i] >= 2)) continue;
+      if (isDashboard && gk === "embedded" && snap.tag[i] === "svg") {
+        const tNodes = snap.elements[i].getElementsByTagName("text");
+        if (tNodes.length) {
+          const parts: string[] = [];
+          for (let k = 0; k < tNodes.length; k += 1) { const p = normWs(tNodes[k].textContent ?? ""); if (p) parts.push(p); }
+          if (parts.length) { const j = parts.join(" "); if (!isTextBoilerplate(j)) snap.dashSvgTexts.push(j); batch.push(i); continue; }
         }
       }
-      // Dashboard: 保留 SVG <text> 数据文本(图表里的可见数据载体),移除其余 svg 子树
-      if (isDashboard && group.key === "embedded" && node.tagName.toLowerCase() === "svg") {
-        const textParts = Array.from(node.querySelectorAll("text"))
-          .map((t) => normalizeWhitespace(t.textContent ?? ""))
-          .filter(Boolean);
-        if (textParts.length) {
-          const replacement = doc.createElement("p");
-          replacement.className = "dashboard-svg-text";
-          replacement.textContent = textParts.join(" ");
-          node.replaceWith(replacement);
-          counts[group.key] -= 1;
-          return;
-        }
-      }
-      node.remove();
-    });
-  }
-  doc.querySelectorAll<HTMLElement>("[style]").forEach((node) => {
-    // 压缩空白以同时命中 `display:none` 与 `display: none`（getAttribute 原样返回属性值）
-    const style = (node.getAttribute("style") ?? "").toLowerCase().replace(/\s+/g, "");
-    if (style.includes("display:none") || style.includes("visibility:hidden")) {
-      counts.hidden += 1;
-      node.remove();
+      counts[gk] += 1; batch.push(i);
     }
-  });
-
-  // Remove sections whose heading signals non-content navigation
-  // ("相关推荐", "Trending", "More articles", etc).
-  const navHeadings = Array.from(
-    doc.querySelectorAll<HTMLElement>(HEADING_SELECTOR)
-  ).filter((h) => NAVIGATION_HEADING_REGEX.test(normalizeWhitespace(h.textContent ?? "")));
-  for (const heading of navHeadings) {
-    const level = parseInt(heading.tagName[1], 10);
-    const firstSibling = heading.nextElementSibling;
-    heading.remove();
-    removeFollowingSiblings(firstSibling, level);
+    for (let k = 0; k < batch.length; k += 1) vRemove(snap, batch[k]);
   }
-// 文本模式级样板清理（移植 defuddle content-patterns 精简）：移除孤立短样板——
-  // byline / 独立日期行 / 社交计数 / "Leave a comment" / newsletter 提示块。
-  // 仅命中短、无正文链接嵌套的叶子元素，正文段落不匹配，防误伤。
-  counts.byline = removeTextPatternBoilerplate(doc);
-
-  return counts;
-}
-
-// Remove siblings starting from a node until a same-or-higher level heading.
-// Used to strip "相关推荐" navigation sections block by block.
-function removeFollowingSiblings(start: Element | null, level: number): void {
-  let node = start;
-  while (node) {
-    const match = node.tagName.match(/^H(\d)$/);
-    if (match && parseInt(match[1], 10) <= level) break;
-    const next = node.nextElementSibling;
-    node.remove();
-    node = next;
+  if (hasStyle) for (let i = 0; i < n; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    if (!(snap.flags[i] & FL_STYLE)) continue;
+    const st = (snap.elements[i].getAttribute("style") ?? "").toLowerCase().replace(/\s+/g, "");
+    if (st.includes("display:none") || st.includes("visibility:hidden")) { counts.hidden += 1; vRemove(snap, i); i += snap.span[i] - 1; }
   }
-}
-
-function selectReadableContent(
-  doc: Document,
-  scoreCache: ScoreCache
-): {
-  root: Element;
-  blocks: Element[];
-  candidates: Array<{ selector: string; root: string; score: number }>;
-  mergedBlockCount: number;
-} {
-  const candidates: Array<{ selector: string; root: string; score: number }> = [];
-  const merged = findReadableSiblingBlocks(doc, scoreCache, candidates);
-  if (merged) return merged;
-
-  const root = findReadableRoot(doc, scoreCache, candidates);
-  return {
-    root,
-    blocks: [root],
-    candidates,
-    mergedBlockCount: 1
-  };
-}
-
-function findReadableSiblingBlocks(
-  doc: Document,
-  scoreCache: ScoreCache,
-  candidates: Array<{ selector: string; root: string; score: number }>
-): { root: Element; blocks: Element[]; candidates: Array<{ selector: string; root: string; score: number }>; mergedBlockCount: number } | undefined {
-  const containers = findReadableSiblingContainers(doc);
-  for (const container of containers) {
-    const blocks = Array.from(container.children).filter(isReadableBlockElement);
-    const scoredBlocks = blocks
-      .map((element) => ({ element, score: scoreElement(element, scoreCache) }))
-      .filter((entry) => entry.score > minimumReadableBlockScore);
-
-    for (const entry of scoredBlocks) {
-      candidates.push({ selector: "readable-sibling", root: describeElement(entry.element), score: Math.round(entry.score) });
-    }
-
-    if (scoredBlocks.length < 2) continue;
-
-    const containerScore = scoreElement(container, scoreCache);
-    candidates.push({ selector: "readable-container", root: describeElement(container), score: Math.round(containerScore) });
-
-    return {
-      root: container,
-      blocks: scoredBlocks.map((entry) => entry.element),
-      candidates,
-      mergedBlockCount: scoredBlocks.length
-    };
-  }
-
-  return undefined;
-}
-
-function findReadableSiblingContainers(doc: Document): Element[] {
-  const containers: Element[] = [];
-  const pending = Array.from(doc.querySelectorAll(readableSiblingContainerSelector));
-  const seen = new Set<Element>();
-
-  while (pending.length) {
-    const container = pending.shift();
-    if (!container || seen.has(container)) continue;
-    seen.add(container);
-    containers.push(container);
-
-    for (const child of Array.from(container.children)) {
-      if (isPotentialReadableBlockContainer(child)) pending.push(child);
+  if (hasHead) for (let i = 0; i < n; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    const t = snap.tag[i];
+    if (t.length !== 2 || !HEADING_TAGS.has(t)) continue;
+    const el = snap.elements[i];
+    if (!NAV_HEAD_RE.test(normWs(readAliveText(el, snap)))) continue;
+    const lvl = t.charCodeAt(1) - 48;
+    vRemove(snap, i);
+    for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
+      const si = snap.index.get(sib);
+      if (si === undefined || !snap.alive[si]) continue;
+      const st = snap.tag[si];
+      if (st.length === 2 && HEADING_TAGS.has(st) && st.charCodeAt(1) - 48 <= lvl) break;
+      vRemove(snap, si);
     }
   }
-
-  return containers;
+  let bylines = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    if (!snap.nonWs[i] || snap.nonWs[i] > 120 || !TEXT_PAT_TAGS.has(snap.tag[i]) || (snap.flags[i] & (FL_MAIN | FL_IMGPIC)) || snap.imgCnt[i] > 0) continue;
+    const text = normWs(readAliveText(snap.elements[i], snap));
+    if (text && text.length <= 120 && isTextBoilerplate(text)) { vRemove(snap, i); bylines += 1; i += snap.span[i] - 1; }
+  }
+  counts.byline = bylines;
+  for (let i = 0; i < n; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    if (!TEXT_BLK_TAGS.has(snap.tag[i]) || (snap.flags[i] & (FL_MAIN | FL_PRECODE)) || isLikelyContent(snap, i)) continue;
+    if (scoreTextBlock(snap, i) < 0) { vRemove(snap, i); i += snap.span[i] - 1; }
+  }
+  return { counts, isDashboard };
 }
 
-function isPotentialReadableBlockContainer(element: Element): boolean {
-  if (!element.children.length) return false;
-  const tag = element.tagName.toLowerCase();
-  return ["main", "article", "section", "div"].includes(tag) ||
-    element.getAttribute("role") === "main" ||
-    hasReadableContentClass(element) ||
-    element.id === "content";
+function isLikelyContent(s: DomSnap, i: number): boolean {
+  const r = s.role[i].toLowerCase(), t = s.tag[i];
+  if (r === "main" || r === "contentinfo" || r === "article" || t === "main" || t === "article" || CONTENT_CLS_RE.test(s.cls[i]) || CONTENT_CLS_RE.test(s.id[i]) || (s.flags[i] & FL_MEDIA)) return true;
+  const ch = s.nonWs[i], pa = s.pCnt[i] + s.liCnt[i];
+  if ((s.flags[i] & FL_IND_HEAD) && !(ch > 50 && pa > 1)) return false;
+  return (ch > 50 && pa > 1) || ch > 100 || (ch > 30 && pa > 0);
 }
 
-function isReadableBlockElement(element: Element): boolean {
-  if (isCodeSnippetContainer(element)) return false;
-  return ["article", "section"].includes(element.tagName.toLowerCase()) ||
-    element.getAttribute("role") === "article" ||
-    hasReadableContentClass(element);
-}
-
-function isCodeSnippetContainer(element: Element): boolean {
-  const classes = Array.from(element.classList);
-  return Boolean(element.querySelector("pre, code")) && (
-    classes.includes("snippet-clipboard-content") ||
-    classes.includes("highlight") ||
-    (classes.includes("notranslate") && classes.includes("overflow-auto"))
-  );
-}
-
-function hasReadableContentClass(element: Element): boolean {
-  return Array.from(element.classList).some((className) =>
-    className === "content" ||
-    /^(post|entry|article|doc|docs|markdown|readable)[-_](content|body)$/iu.test(className) ||
-    /^(content|body)[-_](post|entry|article|doc|docs|markdown|readable)$/iu.test(className)
-  );
-}
-
-function findReadableRoot(
-  doc: Document,
-  scoreCache: ScoreCache,
-  candidates: Array<{ selector: string; root: string; score: number }>
-): Element {
-  const bodyText = normalizeWhitespace(doc.body?.textContent ?? "").length;
-  for (const selector of preferredSelectors) {
-    const elements = Array.from(doc.querySelectorAll(selector));
-    const best = pickBestReadableElement(elements, minimumReadableScore, selector, scoreCache);
-    if (!best) {
-      // 语义标签(main/article/[role='main'])即使分数低于阈值也选中
-      const semantic = elements.find((el) => el.matches(MAIN_CONTENT_SELECTOR));
-      if (semantic && !isCardGrid(semantic)) {
-        // 例外：语义标签占页面可见文本比例过低时不直接信任——无 main 的列表页里
-        // 唯一 <article> 可能是客户端渲染的赞助卡（原子类名站点，清理规则不命中），
-        // continue 交给后续 selector / section,div fallback 选更大的内容容器
-        const semanticText = normalizeWhitespace(semantic.textContent ?? "").length;
-        if (bodyText > 1000 && semanticText < bodyText * 0.1) continue;
-        const score = scoreElement(semantic, scoreCache);
-        candidates.push({ selector, root: describeElement(semantic), score: Math.round(score) });
-        return semantic;
-      }
-      continue;
-    }
-    // Skip card-grid candidates (many small <article> cards on listing pages)
-    if (isCardGrid(best)) continue;
-    // Skip candidates that are tiny relative to page text (listing page with
-    // one slightly-larger card that still misses the real content container)
-    if (bodyText > 1000) {
-      const bestText = normalizeWhitespace(best.textContent ?? "").length;
-      if (bestText < bodyText * 0.02) continue;
-    }
-    return best;
-  }
-
-  const fallbackRoot = doc.body ?? doc.documentElement;
-  return pickBestReadableElement(Array.from(fallbackRoot.querySelectorAll("section, div")), minimumReadableScore, "section, div", scoreCache) ?? fallbackRoot;
-
-  function pickBestReadableElement(candidatesToScore: Element[], minimumScore: number, selector: string, cache: ScoreCache): Element | undefined {
-    let best: { element: Element; score: number } | undefined;
-
-    for (const element of candidatesToScore) {
-      const score = scoreElement(element, cache);
-      candidates.push({ selector, root: describeElement(element), score: Math.round(score) });
-      if (score <= minimumScore) continue;
-      if (!best || score > best.score) best = { element, score };
-    }
-
-    return best?.element;
-  }
-}
-
-function scoreElement(element: Element, scoreCache?: ScoreCache): number {
-  if (scoreCache?.has(element)) return scoreCache.get(element) ?? 0;
-  const text = normalizeWhitespace(element.textContent ?? "");
-  if (!text) {
-    scoreCache?.set(element, 0);
-    return 0;
-  }
-  const linkText = Array.from(element.querySelectorAll("a"))
-    .map((link) => normalizeWhitespace(link.textContent ?? ""))
-    .join("");
-  const linkDensity = linkText.length / text.length;
-  let score = text.length * (1 - Math.min(linkDensity, 0.9));
-  const className = (element.className && typeof element.className === "string")
-    ? element.className
-    : "";
-  if (className && NON_CONTENT_CLASS_REGEX.test(className)) {
-    score *= 0.1;
-  }
-  // —— 移植 defuddle ContentScorer 多信号（scoring.js），换算到字符 scale ——
-  const classLower = className.toLocaleLowerCase();
-  // content 指示类正信号（content/article/post/main/entry/story）
-  if (/\b(content|article|post|main|entry|story)\b/.test(classLower)) {
-    score *= 1.15;
-  }
-  // 段落结构：有 <p> 说明是散文正文而非导航
-  const paragraphCount = element.getElementsByTagName("p").length;
-  if (paragraphCount > 0) {
-    score += text.length * 0.05;
-  }
-  // 日期/作者（byline）信号：含出版日期或 "By <大写>" 的文章正文特征
-  if (/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}|\b(?:by|written by)\s+[A-Z]/i.test(text)) {
-    score += text.length * 0.1;
-  }
-  // 图片密度惩罚：缩略图墙的导航/列表页尺寸降权
-  const imageCount = element.getElementsByTagName("img").length;
-  if (imageCount) {
-    score -= Math.min(imageCount, 6) * text.length * 0.04;
-  }
-  // 嵌套表格惩罚：旧式布局页降权
-  const tableCount = element.getElementsByTagName("table").length;
-  if (tableCount) {
-    score -= tableCount * text.length * 0.03;
-  }
-  scoreCache?.set(element, score);
+function scoreTextBlock(s: DomSnap, i: number): number {
+  const ch = s.nonWs[i];
+  if (ch < 3) return 0;
+  let score = 0;
+  const text = normWs(readAliveText(s.elements[i], s));
+  for (let k = 0; k < text.length; k += 1) if (text.charCodeAt(k) === 44) score += 1;
+  if (NAV_ANY_RE.test(text)) { const l = text.toLowerCase(); for (let k = 0; k < NAV_PATS.length; k += 1) if (NAV_PATS[k].test(l)) score -= 10; }
+  const links = s.aCnt[i], lists = s.listCnt[i];
+  if (links / Math.max(ch, 1) > 0.5) score -= 15;
+  if (links > 1 && ch < 80 && s.aTextLen[i] / (text.length || 1) > 0.8) score -= 15;
+  if (lists > 0 && links > 3 * lists) score -= 10;
+  if (ch < 80 && (s.flags[i] & FL_SOCIAL)) score -= 15;
+  const cls = s.cls[i].toLowerCase(), id = s.id[i].toLowerCase();
+  if (cls || id) for (let k = 0; k < NON_CONTENT_FEATS.length; k += 1) if (cls.includes(NON_CONTENT_FEATS[k]) || id.includes(NON_CONTENT_FEATS[k])) score -= 8;
   return score;
 }
 
-function findTitle(root: Element, doc: Document, url: string): string {
-  const xTitle = findXPostTitle(doc, url);
-  if (xTitle) return xTitle;
-
-  const h1 = normalizeWhitespace(root.querySelector("h1")?.textContent ?? "");
-  const metadataTitle = findDocumentMetadataTitle(doc);
-  const leadingH2 = findLeadingHeading(root, "h2");
-  const fallbackH2 = normalizeWhitespace(root.querySelector("h2")?.textContent ?? "");
-  const docTitle = normalizeWhitespace(doc.title ?? "");
-
-  // App-like pages often expose a placeholder heading (e.g. "Untitled prompt")
-  // while the browser tab title is the reliable identity. Prefer the heading
-  // only when it is a real document title, not a generic app-shell placeholder.
-  if (h1 && !isPlaceholderHeading(h1)) return h1;
-  if (metadataTitle && !isPlaceholderHeading(metadataTitle)) return metadataTitle;
-  if (docTitle) return docTitle;
-  if (leadingH2 && !isPlaceholderHeading(leadingH2)) return leadingH2;
-  if (fallbackH2 && !isPlaceholderHeading(fallbackH2)) return fallbackH2;
-
-  return new URL(url || doc.URL || "https://example.com").hostname;
-}
-
-function findDocumentMetadataTitle(doc: Document): string {
-  return normalizeWhitespace(
-    doc.querySelector<HTMLMetaElement>("meta[property='og:title'], meta[name='twitter:title'], meta[name='title']")?.content ?? ""
-  );
-}
-
-function findLeadingHeading(root: Element, selector: string): string {
-  const heading = root.querySelector(selector);
-  if (!heading) return "";
-
-  const precedingText = normalizeWhitespace(readTextBeforeElement(root, heading));
-  if (precedingText.length > 80) return "";
-
-  return normalizeWhitespace(heading.textContent ?? "");
-}
-
-function readTextBeforeElement(root: Node, target: Element): string {
-  const chunks: string[] = [];
-
-  const walk = (node: Node): boolean => {
-    for (const child of Array.from(node.childNodes)) {
-      if (child === target) return true;
-
-      if (child instanceof Element && child.contains(target)) {
-        return walk(child);
-      }
-
-      chunks.push(child.textContent ?? "");
-    }
-    return false;
-  };
-
-  walk(root);
-  return chunks.join(" ");
-}
-
-function findXPostTitle(doc: Document, url: string): string | undefined {
-  const hostname = new URL(url).hostname;
-  if (!isXHostname(hostname) || !new URL(url).pathname.includes("/status/")) return undefined;
-
-  const metadataTitle = findXMetadataTitle(doc);
-  if (metadataTitle) return metadataTitle;
-
-  const articleTitle = findXArticleHeadingTitle(doc);
-  if (articleTitle) return articleTitle;
-
-  const tweet = doc.querySelector("[data-testid='tweetText']");
-  if (!tweet) return undefined;
-
-  const line = firstTextLine(tweet);
-  if (!line) return undefined;
-
-  return line.length > 90 ? `${line.slice(0, 87)}...` : line;
-}
-
-function findXMetadataTitle(doc: Document): string | undefined {
-  const raw = findDocumentMetadataTitle(doc);
-  if (!raw) return undefined;
-
-  return cleanXTitleCandidate(raw);
-}
-
-function findXArticleHeadingTitle(doc: Document): string | undefined {
-  const article = doc.querySelector("article[data-testid='tweet'], article");
-  if (!article) return undefined;
-
-  const headings = Array.from(article.querySelectorAll("h1, [role='heading'], [data-testid*='title' i]"))
-    .map((node) => normalizeWhitespace(node.textContent ?? ""))
-    .map(cleanXTitleCandidate)
-    .filter(Boolean) as string[];
-  return headings.find((heading) => !isXPageChromeTitle(heading));
-}
-
-function cleanXTitleCandidate(raw: string): string | undefined {
-  const text = normalizeWhitespace(raw)
-    .replace(/\s+[/-]\s+X$/iu, "")
-    .trim();
-  if (!text || isXPageChromeTitle(text) || text.startsWith("@")) return undefined;
-
-  const quoted = text.match(/^[^:：]{1,80}(?:\s+on\s+X|在\s*X\s*上)?\s*[:：]\s*[“"'](.+?)[”"']?$/iu)?.[1];
-  const candidate = normalizeWhitespace(quoted || text);
-  return candidate && !isXPageChromeTitle(candidate) ? candidate : undefined;
-}
-
-function isXPageChromeTitle(text: string): boolean {
-  return /^(x|twitter|文章|post|posts|home|timeline|notifications|messages)$/iu.test(text);
-}
-
-function stripLeadingXArticleChrome(markdown: string, context: { author?: string; title?: string }): string {
-  const author = normalizeWhitespace(context.author ?? "");
-  const handle = author.split(" ").find((part) => part.startsWith("@")) ?? "";
-  const authorName = normalizeWhitespace(author.replace(handle, ""));
-  const title = normalizeWhitespace(context.title ?? "");
-  const lines = markdown.split("\n");
-
-  while (lines.length) {
-    const normalized = normalizeMarkdownLineForComparison(lines[0] ?? "");
-    if (!normalized) {
-      lines.shift();
-      continue;
-    }
-
-    if (
-      isSameXChromeLine(normalized, authorName) ||
-      isSameXChromeLine(normalized, handle) ||
-      isSameXChromeLine(normalized, author) ||
-      isSameXChromeLine(normalized, title) ||
-      isNumericXMetricLine(normalized)
-    ) {
-      lines.shift();
-      continue;
-    }
-
-    break;
-  }
-
-  return lines.join("\n");
-}
-
-function normalizeMarkdownLineForComparison(line: string): string {
-  return normalizeWhitespace(line.replace(/^#{1,6}\s+/u, "").replace(/^[-*]\s+/u, "").replace(/[*_`]/gu, ""));
-}
-
-function isSameXChromeLine(line: string, expected: string): boolean {
-  return Boolean(expected) && line.toLocaleLowerCase() === expected.toLocaleLowerCase();
-}
-
-function isNumericXMetricLine(line: string): boolean {
-  return /^\d{1,3}(?:[,\s]\d{3})*$/.test(line);
-}
-
-function firstTextLine(node: Node): string | undefined {
-  const lines: string[] = [];
-  let current = "";
-
-  const walk = (child: Node): void => {
-    if (child.nodeType === Node.TEXT_NODE) {
-      current += child.textContent ?? "";
-      return;
-    }
-
-    if (!(child instanceof Element)) return;
-    if (child.tagName.toLowerCase() === "br") {
-      pushLine();
-      return;
-    }
-
-    for (const nested of Array.from(child.childNodes)) walk(nested);
-
-    if (["div", "p"].includes(child.tagName.toLowerCase())) pushLine();
-  };
-
-  const pushLine = (): void => {
-    const text = normalizeWhitespace(current);
-    if (text) lines.push(text);
-    current = "";
-  };
-
-  for (const child of Array.from(node.childNodes)) walk(child);
-  pushLine();
-
-  return lines[0];
-}
-
-function isXHostname(hostname: string): boolean {
-  return hostname === "x.com" || hostname.endsWith(".x.com") || hostname === "twitter.com" || hostname.endsWith(".twitter.com");
-}
-
-// Steam 创意工坊物品页（steamcommunity.com/sharedfiles/filedetails/?id=...）：
-// 页面真实正文在 .workshopItemDescription 描述区，其余是 tabs/侧栏/DLC/订阅等
-// UI 骨架（含 display:none 的违规/不兼容通知），全部不进摘要。
-function extractSteamWorkshopPage(doc: Document, url: string): { title: string; text: string; facts: SourceExtractionStageFact[] } | undefined {
-  const pageUrl = new URL(url || doc.URL || "https://example.com");
-  if (!isSteamWorkshopHostname(pageUrl.hostname)) return undefined;
-  if (!/^\/sharedfiles\/filedetails\//i.test(pageUrl.pathname)) return undefined;
-
-  const description = doc.querySelector("#highlightContent, .workshopItemDescription");
-  if (!description) return undefined;
-  const markdown = normalizeMarkdown(nodeToMarkdown(description));
-  if (!markdown) return undefined;
-
-  const title = normalizeWhitespace(doc.querySelector(".workshopItemTitle")?.textContent ?? "")
-    || normalizeWhitespace(doc.title ?? "")
-    || pageUrl.hostname;
-
-  return {
-    title,
-    text: normalizeMarkdown(`# ${title}\n\n${markdown}`),
-    facts: [
-      { label: "页面类型", value: "steam-workshop" },
-      { label: "已选描述区", value: describeElement(description) }
-    ]
-  };
-}
-
-function isSteamWorkshopHostname(hostname: string): boolean {
-  return hostname === "steamcommunity.com" || hostname.endsWith(".steamcommunity.com");
-}
-
-function isPlaceholderHeading(text: string): boolean {
-  return /^(untitled|new (prompt|chat|document|conversation|note))\b/i.test(text);
-}
-
-function nodeToMarkdown(node: Node): string {
-  if (node.nodeType === Node.TEXT_NODE) {
-    return normalizeWhitespace(node.textContent ?? "");
-  }
-
-  if (!(node instanceof Element)) return "";
-
-  const tag = node.tagName.toLowerCase();
-  const children = Array.from(node.childNodes).map(nodeToMarkdown).filter(Boolean);
-  const joined = children.join(tag === "p" || tag.startsWith("h") ? "" : "\n").trim();
-
-  switch (tag) {
-    case "h1":
-      return `# ${normalizeWhitespace(node.textContent ?? "")}\n`;
-    case "h2":
-      return `## ${normalizeWhitespace(node.textContent ?? "")}\n`;
-    case "h3":
-      return `### ${normalizeWhitespace(node.textContent ?? "")}\n`;
-    case "p":
-      return `${normalizeWhitespace(node.textContent ?? "")}\n`;
-    case "li":
-      return `- ${normalizeWhitespace(node.textContent ?? "")}`;
-    case "ul":
-    case "ol":
-      return `${children.join("\n")}\n`;
-    case "blockquote":
-      return `${joined
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n")}\n`;
-    case "pre":
-    case "code":
-      return `\`\`\`\n${node.textContent?.trim() ?? ""}\n\`\`\`\n`;
-    case "br":
-      return "\n";
-    default:
-      return joined ? `${joined}\n` : "";
-  }
-}
-
-function normalizeMarkdown(markdown: string): string {
-  return markdown
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-function markdownToPlainText(markdown: string): string {
-  return normalizeWhitespace(
-    markdown
-      .replace(/```[^\n]*\n([\s\S]*?)\n```/gu, "$1")
-      .replace(/^#{1,6}\s+/gmu, "")
-      .replace(/^\s*[-*]\s+/gmu, "")
-      .replace(/^\s*\d+[.)]\s+/gmu, "")
-      .replace(/^>\s?/gmu, "")
-      .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
-      .replace(/[*_`]/gu, "")
-  );
-}
-
-function normalizeWhitespace(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-function platformDiagnostics(
-  doc: Document,
-  payload: SourcePayload,
-  selectedRoot: string,
-  facts: SourceExtractionStageFact[] = [],
-  options: Pick<ReadableExtractionDiagnostics, "lowConfidence" | "lowConfidenceDetail"> = {}
-): ReadableExtractionDiagnostics {
-  return {
-    bodyTextLength: safeTextLength(doc.body ?? doc.documentElement),
-    selectedTextLength: normalizeWhitespace(payload.text).length,
-    selectedRoot,
-    candidateCount: 0,
-    candidates: [],
-    removedNodeCounts: Object.fromEntries(boilerplateGroups.map((group) => [group.key, 0])) as Record<BoilerplateGroupKey, number>,
-    mergedBlockCount: 1,
-    facts,
-    ...options
-  };
-}
-
-function safeTextLength(element: Element | null): number {
-  return normalizeWhitespace(element?.textContent ?? "").length;
-}
-
-function describeElement(element: Element): string {
-  const tag = element.tagName.toLowerCase();
-  const id = element.id ? `#${element.id}` : "";
-  const classes = Array.from(element.classList).slice(0, 3).map((className) => `.${className}`).join("");
-  return `${tag}${id}${classes}`;
-}
-interface SchemaOrgArticle { text: string; title: string; }
-
-function extractSchemaOrgArticle(doc: Document): SchemaOrgArticle | undefined {
-  const scripts = Array.from(doc.querySelectorAll<HTMLScriptElement>('script[type="application/ld+json"]'));
-  const items: unknown[] = [];
-  for (const script of scripts) {
-    let content = script.textContent ?? "";
-    try {
-      content = content
-        .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "")
-        .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1")
-        .trim();
-      const parsed = JSON.parse(content) as unknown;
-      if (parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>)["@graph"])) {
-        items.push(...((parsed as Record<string, unknown>)["@graph"] as unknown[]));
-      } else {
-        items.push(parsed);
-      }
-    } catch {
-      // 忽略解析失败的 JSON-LD 块
-    }
-  }
-  if (!items.length) return undefined;
-  const found = findSchemaOrgArticleIn(items);
-  if (!found) return undefined;
-  return { text: schemaOrgTextToPlain(found.text, doc), title: found.title };
-}
-
-type SchemaOrgArticleHit = { text: string; title: string };
-
-function findSchemaOrgArticleIn(items: unknown, depth = 0): SchemaOrgArticleHit | undefined {
-  if (!items || depth > 10) return undefined;
-  const list = Array.isArray(items) ? items : [items];
-  for (const item of list) {
-    if (Array.isArray(item)) {
-      const found = findSchemaOrgArticleIn(item, depth + 1);
-      if (found) return found;
-      continue;
-    }
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    const textValue =
-      typeof obj.text === "string" ? obj.text
-      : typeof obj.articleBody === "string" ? obj.articleBody
-      : "";
-    if (textValue.trim()) {
-      return { text: textValue, title: typeof obj.headline === "string" ? obj.headline : "" };
-    }
-    if (Array.isArray(obj["@graph"])) {
-      const found = findSchemaOrgArticleIn(obj["@graph"], depth + 1);
-      if (found) return found;
-    }
-  }
-  return undefined;
-}
-
-function schemaOrgTextToPlain(text: string, doc: Document): string {
-  const container = doc.createElement("div");
-  container.innerHTML = text;
-  return normalizeWhitespace(container.textContent ?? "");
-}
-
-function countWords(text: string): number {
-  // 按有效字符数计数（对无空格分词的中文/日文也成立），仅用于内容量比例判断
-  return text.replace(/\s+/g, "").length;
-}
-
-function removeTextPatternBoilerplate(doc: Document): number {
-  let removed = 0;
-  for (const el of Array.from(doc.querySelectorAll<HTMLElement>("p,div,span,li,h1,h2,h3"))) {
-    if (el.matches(MAIN_CONTENT_SELECTOR) || el.querySelector(MAIN_CONTENT_SELECTOR)) continue;
-    const text = normalizeWhitespace(el.textContent ?? "");
-    if (!text || text.length > 120) continue;
-    if (el.querySelector("img,picture")) continue;
-    if (!isTextBoilerplate(text)) continue;
-    el.remove();
-    removed += 1;
-  }
-  return removed;
-}
-
-function isTextBoilerplate(text: string): boolean {
-  // 社交计数：`12 Likes` / `3 赞`
-  if (/^\d{1,6}\s+(?:Likes?|Comments?|Shares?|Retweets?|Reposts?|Restacks?|赞|评论|分享|人已读)$/iu.test(text)) return true;
-  // 精确样板短短语
-  if (/^(?:Leave a (?:comment|reply)|Comments?|pinned|Loading\.\.\.|Share this|Follow us)$/iu.test(text)) return true;
-  // newsletter 提示（成对关键词，短块）——与 removeBoilerplate 的 newsletter 组互补（该组靠类名）
-  if (/(?:subscribe|sign[- ]?up|get (?:the )?(?:latest|updates)|不要错过|订阅)[\s\S]{0,40}(?:newsletter|email|简报|资讯)/iu.test(text)) return true;
-  if (/订阅[\s\S]{0,40}(?:电子报|推送|周刊)/u.test(text)) return true;
-  // byline：`By <Name>` / `Posted by <Name>` 开头。`By <4位年份>` 视为正文句子，不删。
-  if (text.length <= 80 && /^(?:posted\s+)?by\s+(?!\d{4})\S/iu.test(text)) return true;
-  // 独立日期行（可含 read time）：剔除日期/词/标点后余留极短 → 元数据行而非正文
-  const HAS_DATE = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4}|\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}|\d{4}-\d{1,2}-\d{1,2}/iu;
-  if (HAS_DATE.test(text)) {
-    const residual = text
-      .replace(HAS_DATE, " ")
+function isTextBoilerplate(t: string): boolean {
+  if (/^\d{1,6}\s+(?:Likes?|Comments?|Shares?|Retweets?|Reposts?|Restacks?|赞|评论|分享|人已读)$/iu.test(t)) return true;
+  if (/^(?:Leave a (?:comment|reply)|Comments?|pinned|Loading\.\.\.|Share this|Follow us)$/iu.test(t)) return true;
+  if (/(?:subscribe|sign[- ]?up|get (?:the )?(?:latest|updates)|不要错过|订阅)[\s\S]{0,40}(?:newsletter|email|简报|资讯)/iu.test(t) || /订阅[\s\S]{0,40}(?:电子报|推送|周刊)/u.test(t)) return true;
+  if (t.length <= 80 && /^(?:posted\s+)?by\s+(?!\d{4})\S/iu.test(t)) return true;
+  if (HAS_DATE_RE.test(t)) {
+    const res = t.replace(HAS_DATE_RE, " ")
       .replace(/\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/giu, " ")
       .replace(/\b\d+(?:st|nd|rd|th)?\b|\b\d+\s*min(?:ute)?s?\b|\bread(?:ing)?\s*time\b|\bmin(?:ute)?s?\b|\bread\b/giu, " ")
       .replace(/[|·•–—\-,:.\s]+/g, "");
-    if (residual.length < 8) return true;
+    if (res.length < 8) return true;
   }
   return false;
 }
 
-// —— defuddle `scoreNonContentBlock` 文本特征导航移除（removals/scoring.js）——
-// 不依赖 class 名，靠块内导航指示词 + 链接密度的负分，负分则整块移除，
-// 用于兜住首页/聚合页无 class 的导航墙与侧边栏（defuddle-text-feature-removal）。
-const NAV_INDICATOR_PATTERNS = [
-  "advertisement", "all rights reserved", "banner", "cookie", "comments",
-  "copyright", "follow me", "follow us", "footer", "header", "homepage",
-  "login", "menu", "more articles", "more like this", "most read", "nav",
-  "navigation", "newsletter", "popular", "privacy", "recommended", "register",
-  "related", "responses", "share", "sidebar", "sign in", "sign up", "signup",
-  "social", "sponsored", "subscribe", "terms", "trending",
-].map((word) => new RegExp(`\\b${word.replace(/\s+/g, "\\s+")}\\b`, "i"));
+const isReadableCls = (cls: string): boolean => Boolean(cls) && cls.split(/\s+/).some((c) => c === "content" || /^(post|entry|article|doc|docs|markdown|readable)[-_](content|body)$/iu.test(c) || /^(content|body)[-_](post|entry|article|doc|docs|markdown|readable)$/iu.test(c));
 
-const SOCIAL_LINK_REGEX =
-  /linkedin\.com\/(?:in|company)\/|twitter\.com\/(?!intent\b)\w|x\.com\/(?!intent\b)\w|facebook\.com\/(?!share\b)\w|instagram\.com\/\w|threads\.net\/\w|mastodon\.\w/i;
+function isSmallCard(el: Element, snap: DomSnap): boolean {
+  const idx = snap.index.get(el);
+  if (idx !== undefined && snap.hCnt[idx] === 0) return false;
+  const hs = el.querySelectorAll("h1,h2,h3,h4,h5,h6");
+  if (!hs.length) return false;
+  let hLen = 0;
+  for (let i = 0; i < hs.length; i += 1) { const hi = snap.index.get(hs[i]); if (hi === undefined || snap.alive[hi]) hLen += normWs(readAliveText(hs[i], snap)).length; }
+  return normWs(readAliveText(el, snap)).length - hLen <= 80;
+}
 
-const TEXT_BLOCK_SELECTOR = "div,section,article,main,aside,header,footer,nav";
+function isCardGrid(cand: Element, snap: DomSnap): boolean {
+  const parent = cand.parentElement;
+  if (!parent) return false;
+  const sibs: Element[] = [];
+  for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+    const ci = snap.index.get(c);
+    if ((ci === undefined || snap.alive[ci]) && c.tagName === cand.tagName) sibs.push(c);
+  }
+  if (sibs.length < 4 || !isSmallCard(cand, snap)) return false;
+  let small = 0;
+  for (let i = 0; i < sibs.length; i += 1) if (isSmallCard(sibs[i], snap)) small += 1;
+  return small >= Math.ceil(sibs.length / 2);
+}
 
-const NON_CONTENT_CLASS_FEATURES = [
-  "advert", "ad-", "ads", "banner", "cookie", "copyright", "footer", "header",
-  "homepage", "menu", "nav", "newsletter", "popular", "privacy", "recommended",
-  "related", "rights", "sidebar", "social", "sponsored", "subscribe",
-  "terms", "trending", "widget",
-];
+function scoreEl(el: Element, cache: Map<Element, number>, snap: DomSnap, pruneMin = 0): number {
+  const hit = cache.get(el);
+  if (hit !== undefined) return hit;
+  const idx = snap.index.get(el);
+  if (idx !== undefined) {
+    const nws = snap.nonWs[idx];
+    if (!nws || (pruneMin > 0 && Math.min(snap.textLen[idx], nws * 2) * 1.3 <= pruneMin)) { cache.set(el, 0); return 0; }
+  }
+  const text = normWs(readAliveText(el, snap));
+  if (!text) { cache.set(el, 0); return 0; }
+  let linkLen = 0;
+  if (idx !== undefined && !snap.removedInLink) {
+    if (snap.aCnt[idx] > 0) linkLen = snap.tag[idx] === "a" ? Math.max(0, snap.aNormLen[idx] - text.length) : snap.aNormLen[idx];
+  } else {
+    const ls = el.getElementsByTagName("a");
+    for (let i = 0; i < ls.length; i += 1) { const li = snap.index.get(ls[i]); if (li === undefined || snap.alive[li]) linkLen += normLen(readAliveText(ls[i], snap)); }
+  }
+  let sc = text.length * (1 - Math.min(linkLen / text.length, 0.9));
+  const cls = idx !== undefined ? snap.cls[idx] : (el.getAttribute("class") ?? "");
+  if (cls && NON_CONTENT_CLS_RE.test(cls)) sc *= 0.1;
+  if (cls && CONTENT_CLS_RE.test(cls)) sc *= 1.15;
+  const pC = idx !== undefined ? snap.pCnt[idx] - (snap.tag[idx] === "p" ? 1 : 0) : el.getElementsByTagName("p").length;
+  if (pC > 0) sc += text.length * 0.05;
+  if (DATE_BYLINE_RE.test(text)) sc += text.length * 0.1;
+  const iC = idx !== undefined ? snap.imgCnt[idx] - (snap.tag[idx] === "img" ? 1 : 0) : el.getElementsByTagName("img").length;
+  if (iC > 0) sc -= Math.min(iC, 6) * text.length * 0.04;
+  const tC = idx !== undefined ? snap.tabCnt[idx] - (snap.tag[idx] === "table" ? 1 : 0) : el.getElementsByTagName("table").length;
+  if (tC > 0) sc -= tC * text.length * 0.03;
+  cache.set(el, sc);
+  return sc;
+}
 
-function isLikelyContentBlock(element: Element): boolean {
-  const role = (element.getAttribute("role") ?? "").toLowerCase();
-  const tag = element.tagName.toLowerCase();
-  if (role === "main" || role === "contentinfo" || role === "article") return true;
-  // `<main>`/`<article>` 语义标签即内容区（隐式 role 拿不到），绝不当作导航移除
-  if (tag === "main" || tag === "article") return true;
-  const className = (element.className && typeof element.className === "string")
-    ? element.className.toLowerCase()
-    : "";
-  const id = element.id.toLowerCase();
-  if (/\b(content|article|post|entry|main)\b/.test(className) || /\b(content|article|post|entry|main)\b/.test(id)) return true;
-  if (element.querySelector("pre, table, figure, picture")) return true;
-  // defuddle isLikelyContent 导航标题检测：块内标题若为导航指示词（Most read/More like this…）
-  // 且无实质段落，则整块仍是导航，不进内容保护
-  const chars = countWords(element.textContent ?? "");
-  const para = element.getElementsByTagName("p").length + element.getElementsByTagName("li").length;
-  for (const heading of element.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
-    const hText = normalizeWhitespace(heading.textContent ?? "").trim().toLowerCase();
-    if (hText && NAV_INDICATOR_PATTERNS.some((pattern) => pattern.test(hText))) {
-      if (!(chars > 50 && para > 1)) return false;
+function selectReadable(snap: DomSnap): { root: Element; blocks: Element[]; candidates: Array<{ selector: string; root: string; score: number }>; mergedBlockCount: number } {
+  const root = snap.root, cache = new Map<Element, number>(), candidates: Array<{ selector: string; root: string; score: number }> = [];
+  const sibSeeds: Element[] = [], buckets: Element[][] = PREF_SELS.map(() => []), fallbacks: Element[] = [];
+  const classify = (el: Element, t: string, c: string, id: string, r: string) => {
+    if (t === "main" || r === "main" || id === "content" || (c && hasAnyClsWord(c, SIB_CLS))) sibSeeds.push(el);
+    if (t === "article") buckets[0].push(el);
+    if (t === "main") buckets[1].push(el);
+    if (r === "main") buckets[2].push(el);
+    if (id === "content") buckets[8].push(el);
+    if (c && hasAnyClsWord(c, PREF_CLS)) {
+      if (hasClsWord(c, "markdown-body")) buckets[3].push(el);
+      if (hasClsWord(c, "docs-content")) buckets[4].push(el);
+      if (hasClsWord(c, "doc-content")) buckets[5].push(el);
+      if (hasClsWord(c, "post-content")) buckets[6].push(el);
+      if (hasClsWord(c, "entry-content")) buckets[7].push(el);
+      if (hasClsWord(c, "content")) buckets[9].push(el);
+    }
+  };
+  classify(root, ltag(root), root.getAttribute("class") ?? "", root.getAttribute("id") ?? "", root.getAttribute("role") ?? "");
+  for (let i = 0; i < snap.elements.length; i += 1) {
+    if (!snap.alive[i]) { i += snap.span[i] - 1; continue; }
+    classify(snap.elements[i], snap.tag[i], snap.cls[i], snap.id[i], snap.role[i]);
+    if (snap.tag[i] === "div" || snap.tag[i] === "section") fallbacks.push(snap.elements[i]);
+  }
+  const seen = new Set<Element>();
+  for (let idx = 0; idx < sibSeeds.length; idx += 1) {
+    const container = sibSeeds[idx];
+    if (seen.has(container)) continue;
+    seen.add(container);
+    const scored: Array<{ el: Element; sc: number }> = [];
+    for (let ch = container.firstElementChild; ch; ch = ch.nextElementSibling) {
+      const ci = snap.index.get(ch);
+      if (ci !== undefined && !snap.alive[ci]) continue;
+      const t = ci !== undefined ? snap.tag[ci] : ltag(ch), c = ci !== undefined ? snap.cls[ci] : (ch.getAttribute("class") ?? ""), r = ci !== undefined ? snap.role[ci] : (ch.getAttribute("role") ?? "");
+      if (ch.firstElementChild && (t === "main" || t === "article" || t === "section" || t === "div" || r === "main" || isReadableCls(c) || ch.id === "content")) sibSeeds.push(ch);
+      const isCode = Boolean(c) && (hasClsWord(c, "snippet-clipboard-content") || hasClsWord(c, "highlight") || (hasClsWord(c, "notranslate") && hasClsWord(c, "overflow-auto"))) && Boolean(ch.querySelector("pre, code"));
+      if (!isCode && (t === "article" || t === "section" || r === "article" || isReadableCls(c))) {
+        const sc = scoreEl(ch, cache, snap);
+        if (sc > 50) { scored.push({ el: ch, sc }); candidates.push({ selector: "readable-sibling", root: describeEl(ch), score: Math.round(sc) }); }
+      }
+    }
+    if (scored.length >= 2) {
+      candidates.push({ selector: "readable-container", root: describeEl(container), score: Math.round(scoreEl(container, cache, snap)) });
+      return { root: container, blocks: scored.map((e) => e.el), candidates, mergedBlockCount: scored.length };
     }
   }
-  // defuddle isLikelyContent 段落信号：有段落 + 足够篇幅都是正文，绝不当作导航移除
-  if (chars > 50 && para > 1) return true;
-  if (chars > 100) return true;
-  if (chars > 30 && para > 0) return true;
+  // Use directOnly=true to compute bodyText without triggering element.textContent getters on candidates!
+  const bodyText = normLen(readAliveText(root, snap, true));
+  const pick = (list: Element[], minSc: number, sel: string, prune = 0): Element | undefined => {
+    let best: { el: Element; sc: number } | undefined;
+    for (const el of list) {
+      const sc = scoreEl(el, cache, snap, prune);
+      if (prune > 0 && sc === 0) continue;
+      candidates.push({ selector: sel, root: describeEl(el), score: Math.round(sc) });
+      if (sc > minSc && (!best || sc > best.sc)) best = { el, sc };
+    }
+    return best?.el;
+  };
+  for (let s = 0; s < PREF_SELS.length; s += 1) {
+    const list = buckets[s];
+    if (!list.length) continue;
+    const sel = PREF_SELS[s], best = pick(list, 80, sel, 0);
+    if (!best) {
+      if (s <= 2 && list[0] && !isCardGrid(list[0], snap) && (bodyText <= 1000 || normLen(readAliveText(list[0], snap, true)) >= bodyText * 0.1)) {
+        candidates.push({ selector: sel, root: describeEl(list[0]), score: Math.round(scoreEl(list[0], cache, snap)) });
+        return { root: list[0], blocks: [list[0]], candidates, mergedBlockCount: 1 };
+      }
+      continue;
+    }
+    if (isCardGrid(best, snap)) continue;
+    if (bodyText > 1000 && normLen(readAliveText(best, snap, true)) < bodyText * 0.02) continue;
+    return { root: best, blocks: [best], candidates, mergedBlockCount: 1 };
+  }
+  const chosen = pick(fallbacks, 80, "section, div", 80) ?? root;
+  return { root: chosen, blocks: [chosen], candidates, mergedBlockCount: 1 };
+}
+
+export const extractReadableDocument = async (doc: Document, url: string): Promise<SourcePayload> => (await extractWithDiagAsync(doc, url)).payload;
+export const diagnoseReadableDocument = (doc: Document, url: string): ReadableExtractionDiagnostics => extractWithDiagSync(doc, url).diagnostics;
+
+export function isDashboardDocument(doc: Document): boolean {
+  const root = doc.body ?? doc.documentElement;
+  if (!root) return false;
+  let charts = root.getElementsByTagName("canvas").length;
+  if (charts < 2) { const svgs = root.getElementsByTagName("svg"); for (let i = 0; i < svgs.length && charts < 2; i += 1) if (isChartSvg(svgs[i])) charts += 1; }
+  if (charts < 2) return false;
+  let h = 0;
+  for (const t of HEADING_TAGS) if ((h += root.getElementsByTagName(t).length) >= 6) return true;
   return false;
 }
 
-function scoreTextBlock(element: Element): number {
-  let score = 0;
-  const text = normalizeWhitespace(element.textContent ?? "");
-  const chars = countWords(text);
-  if (chars < 3) return 0;
-  score += text.split(",").length - 1;
-  const lower = text.toLowerCase();
-  for (const pattern of NAV_INDICATOR_PATTERNS) {
-    if (pattern.test(lower)) score -= 10;
-  }
-  const links = Array.from(element.getElementsByTagName("a"));
-  const linkCount = links.length;
-  if (linkCount / Math.max(chars, 1) > 0.5) score -= 15;
-  if (linkCount > 1 && chars < 80) {
-    const linkText = links.reduce((sum, link) => sum + (link.textContent ?? "").length, 0);
-    if (linkText / (text.length || 1) > 0.8) score -= 15;
-  }
-  const lists = element.getElementsByTagName("ul").length + element.getElementsByTagName("ol").length;
-  if (lists > 0 && linkCount > 3 * lists) score -= 10;
-  if (chars < 80 && links.some((link) => SOCIAL_LINK_REGEX.test((link.getAttribute("href") ?? "").toLowerCase()))) {
-    score -= 15;
-  }
-  const className = (element.className && typeof element.className === "string")
-    ? element.className.toLowerCase()
-    : "";
-  const id = element.id.toLowerCase();
-  for (const feature of NON_CONTENT_CLASS_FEATURES) {
-    if (className.includes(feature) || id.includes(feature)) score -= 8;
-  }
-  return score;
+function isChartSvg(svg: Element): boolean {
+  if (svg.getAttribute("aria-hidden") === "true" || svg.closest("button, a, nav, header, footer")) return false;
+  const cls = svg.getAttribute("class") ?? "";
+  if (cls && SVG_ICON_RE.test(cls)) return false;
+  const px = (raw: string | null) => { if (!raw) return undefined; const t = raw.trim().toLowerCase(); if (!t || t.endsWith("%")) return undefined; const v = parseFloat(t); return Number.isFinite(v) ? (t.endsWith("em") || t.endsWith("rem") ? v * 16 : v) : undefined; };
+  const w = px(svg.getAttribute("width")), h = px(svg.getAttribute("height"));
+  if ((w !== undefined && w > 0 && w < 120) || (h !== undefined && h > 0 && h < 120)) return false;
+  if (svg.getElementsByTagName("text").length > 0 || (w !== undefined && h !== undefined && w >= 120 && h >= 120)) return true;
+  if (!svg.children.length) return !(cls && SVG_SMALL_RE.test(cls));
+  const vb = svg.getAttribute("viewBox");
+  if (vb && (!cls || !SVG_SMALL_RE.test(cls))) { const p = vb.trim().split(/[\s,]+/); if (p.length === 4 && Number(p[2]) >= 120 && Number(p[3]) >= 120) return true; }
+  return false;
 }
 
-function removeNavBlocksByText(doc: Document): void {
-  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(TEXT_BLOCK_SELECTOR));
-  for (const element of candidates) {
-    if (isLikelyContentBlock(element)) continue;
-    // 不删除包含语义正文标签(main/article/[role='main'])的容器
-    if (element.querySelector(MAIN_CONTENT_SELECTOR)) continue;
-    if (element.closest("pre, code, td, th")) continue;
-    if (scoreTextBlock(element) < 0) element.remove();
+async function extractWithDiagAsync(doc: Document, url: string): Promise<{ payload: SourcePayload; diagnostics: ReadableExtractionDiagnostics }> {
+  const gdocs = await fetchGoogleDocsDocumentText(url, doc.title ?? "");
+  if (gdocs) {
+    const p: SourcePayload = { url, title: gdocs.title, ...buildSourceMetadata(doc, url), sourceKind: "page-readable", text: gdocs.text, sourceMarkdown: gdocs.text, sourceText: gdocs.text, capturedAt: Date.now() };
+    const d = platformDiag(doc, p, "google-docs", [{ label: "页面类型", value: "google-docs" }, { label: "获取方式", value: "导出接口 export?format=txt" }]);
+    return { payload: { ...p, extractionDiagnostics: buildSourceDiag(d) }, diagnostics: d };
   }
+  const res = extractWithDiagSync(doc, url);
+  try {
+    const extractor = await ensurePageExtractor();
+    if (extractor) {
+      const removedSummary = Object.entries(res.diagnostics.removedNodeCounts)
+        .filter(([, c]) => c > 0)
+        .map(([k, c]) => `${k}:${c}`)
+        .join(", ");
+      const lowConfidence = Boolean(
+        res.diagnostics.lowConfidence ??
+        (BODY_ROOT_RE.test(res.diagnostics.selectedRoot) && res.diagnostics.bodyTextLength >= 1000 && res.diagnostics.selectedTextLength < res.diagnostics.bodyTextLength * 0.05)
+      );
+      const enhanced = extractor.extract(doc, url, {
+        baseline: {
+          payload: res.payload,
+          selectedRoot: res.diagnostics.selectedRoot,
+          bodyTextLength: res.diagnostics.bodyTextLength,
+          candidateCount: res.diagnostics.candidateCount,
+          mergedBlockCount: res.diagnostics.mergedBlockCount,
+          isDashboard: res.isDashboard,
+          dashboardSvgTexts: res.dashboardSvgTexts,
+          ...(removedSummary ? { removedSummary } : {}),
+          lowConfidence
+        }
+      });
+      return { payload: enhanced, diagnostics: res.diagnostics };
+    }
+  } catch (error) {
+    console.warn("[YouMind] extract: page-extractor failed, falling back to baseline", error instanceof Error ? error.message : String(error));
+  }
+  return res;
 }
 
-
-// —— defuddle `flattenShadowRoots` 移植（task defuddle-shadow）——
-// content script 跑在 live DOM：doc.cloneNode(true) 不复制 shadow root（shadow 内容不序列化），
-// 正文会从自定义元素里丢失。此处从 live doc 读各元素 shadowRoot.innerHTML 填回 clone 对应宿主。
-function flattenShadowRoots(live: Document, clone: Document): void {
-  if (!live.body || !clone.body) return;
-  const liveEls = Array.from(live.body.querySelectorAll("*"));
-  const firstWithShadow = liveEls.find((el) => el.shadowRoot);
-  if (!firstWithShadow) return;
-  // content script 隔离 world 有时 shadowRoot 存在但内容空（defuddle 同款检查）；
-  // 读得到才摊平，否则交给外部主世界脚本（data-defuddle-shadow）处理。
-  if ((firstWithShadow.shadowRoot?.childNodes?.length ?? 0) === 0) return;
-  const cloneEls = Array.from(clone.body.querySelectorAll("*"));
-  if (liveEls.length !== cloneEls.length) return;
-  for (let i = liveEls.length - 1; i >= 0; i--) {
-    const orig = liveEls[i] as Element & { shadowRoot?: ShadowRoot };
-    if (!orig.shadowRoot) continue;
-    const target = cloneEls[i];
-    if (!target) continue;
-    const html = orig.shadowRoot.innerHTML;
-    if (html.length > 0) replaceShadowHost(target, html, clone);
+function extractWithDiagSync(doc: Document, url: string): { payload: SourcePayload; diagnostics: ReadableExtractionDiagnostics; isDashboard: boolean; dashboardSvgTexts: string[] } {
+  let pageUrl: URL;
+  try { pageUrl = new URL(url || doc.URL || "https://example.com"); } catch { pageUrl = new URL("https://example.com"); }
+  const metaIndex = buildDocumentMetaIndex(doc);
+  const plat = extractPlatform(doc, pageUrl, metaIndex);
+  if (plat) {
+    const p: SourcePayload = { url, title: plat.title, ...buildSourceMetadata(doc, url, metaIndex), sourceKind: "page-readable", text: plat.text, sourceMarkdown: plat.text, sourceText: mdToPlain(plat.text), capturedAt: Date.now() };
+    const d = platformDiag(doc, p, plat.root, plat.facts);
+    return { payload: { ...p, extractionDiagnostics: buildSourceDiag(d) }, diagnostics: d, isDashboard: false, dashboardSvgTexts: [] };
   }
+  const liveRoot = doc.body ?? doc.documentElement;
+  let snap = buildVirtualSnap(liveRoot);
+  if (snap.hasShadow) {
+    const cloned = liveRoot.cloneNode(true) as Element;
+    flattenShadows(liveRoot, cloned, doc);
+    snap = buildVirtualSnap(cloned);
+  }
+  const { counts, isDashboard } = removeBoilerplateVirtual(snap, doc.body ? doc.head : null);
+  const sel = selectReadable(snap);
+  const parts = sel.blocks.map((b) => nodeToMd(b, snap));
+  if (isDashboard && snap.dashSvgTexts.length) parts.push(...snap.dashSvgTexts);
+  const text = normMd(parts.join("\n\n"));
+  const title = sel.mergedBlockCount > 1 ? normWs(doc.title ?? "") || findTitle(sel.root, doc, pageUrl, metaIndex, snap) : findTitle(sel.root, doc, pageUrl, metaIndex, snap);
+  const domW = countNonWs(text), schema = extractSchemaOrg(doc, Math.max(Math.floor(domW * 1.5), 9)), schW = schema ? countNonWs(schema.text) : 0;
+  const useSch = schW > domW * 1.5 && schW >= 10, effText = useSch ? schema!.text : text, effTitle = useSch && schema!.title ? schema!.title : title;
+  const payloadText = effText || normWs(readAliveText(sel.root, snap)), srcMd = effText || payloadText;
+  const payload: SourcePayload = { url, title: effTitle, ...buildSourceMetadata(doc, url, metaIndex), sourceKind: "page-readable", text: payloadText, sourceMarkdown: srcMd, sourceText: mdToPlain(srcMd), capturedAt: Date.now() };
+  const diag: ReadableExtractionDiagnostics = { bodyTextLength: snap.bodyTextLen, selectedTextLength: normLen(payloadText), selectedRoot: describeEl(sel.root), candidateCount: sel.candidates.length, candidates: sel.candidates, removedNodeCounts: counts, mergedBlockCount: sel.mergedBlockCount, ...(useSch ? { facts: [{ label: "正文来源", value: "schema.org (JSON-LD)" }] } : {}) };
+  return { payload: { ...payload, extractionDiagnostics: buildSourceDiag(diag) }, diagnostics: diag, isDashboard, dashboardSvgTexts: snap.dashSvgTexts.slice() };
 }
 
-function replaceShadowHost(el: Element, shadowHtml: string, doc: Document): void {
-  const template = doc.createElement("template");
-  template.innerHTML = shadowHtml;
-  const fragment = template.content;
-  // 自定义元素（tag 含 `-`）替换为 div，防样品被当作宿主重新初始化
-  if (el.tagName.includes("-")) {
-    const div = doc.createElement("div");
-    div.appendChild(fragment);
-    el.parentNode?.replaceChild(div, el);
+function buildSourceDiag(d: ReadableExtractionDiagnostics): SourceExtractionDiagnostics {
+  const low = d.lowConfidence ?? (BODY_ROOT_RE.test(d.selectedRoot) && d.bodyTextLength >= 1000 && d.selectedTextLength < d.bodyTextLength * 0.05);
+  const removed = Object.entries(d.removedNodeCounts).filter(([, c]) => c > 0).map(([k, c]) => `${k}:${c}`).join(", ");
+  return {
+    lowConfidence: low,
+    stages: [
+      { id: "readable", status: low ? "warning" : "success", label: "正文抽取", detail: low ? d.lowConfidenceDetail ?? "正文选择置信度偏低，可展开检查来源。" : "已抽取清洗后的正文。", facts: [{ label: "选中区域", value: d.selectedRoot }, { label: "正文长度", value: String(d.selectedTextLength) }, { label: "页面文本", value: String(d.bodyTextLength) }, { label: "候选数", value: String(d.candidateCount) }, { label: "合并块数", value: String(d.mergedBlockCount) }, ...(d.facts ?? []), ...(removed ? [{ label: "清理节点", value: removed }] : [])] },
+      { id: "truncation", status: "success", label: "截断", detail: "正文抽取阶段未截断来源文本。" }
+    ]
+  };
+}
+
+// ---- Platform Extractors ----
+type PlatRes = { root: string; title: string; text: string; facts: SourceExtractionStageFact[] };
+const isXHost = (h: string) => h === "x.com" || h.endsWith(".x.com") || h === "twitter.com" || h.endsWith(".twitter.com");
+const isXChrome = (t: string) => /^(x|twitter|文章|post|posts|home|timeline|notifications|messages)$/iu.test(t);
+
+function extractPlatform(doc: Document, url: URL, meta: DocumentMetaIndex): PlatRes | undefined {
+  const h = url.hostname;
+  if (h === "github.com" || h.endsWith(".github.com")) return extractGitHub(doc, url);
+  if (h === "reddit.com" || h.endsWith(".reddit.com")) return extractReddit(doc, url);
+  if (/\/t\//.test(url.pathname) && Boolean(doc.querySelector("#topic-title, .topic-post .cooked, article[id^='post_'] .cooked")) && (h === "linux.do" || h.endsWith(".linux.do") || meta.hasDiscourseGenerator || Boolean(doc.querySelector("#reply-control, .topic-status-info")))) return extractDiscourse(doc, url);
+  if (isXHost(h) && url.pathname.includes("/status/")) return extractXThread(doc, url, meta);
+  if ((h === "steamcommunity.com" || h.endsWith(".steamcommunity.com")) && /^\/sharedfiles\/filedetails\//i.test(url.pathname)) {
+    const d = doc.querySelector("#highlightContent, .workshopItemDescription"), md = d ? normMd(nodeToMd(d)) : "";
+    if (!d || !md) return undefined;
+    const title = normWs(doc.querySelector(".workshopItemTitle")?.textContent ?? "") || normWs(doc.title ?? "") || h;
+    return { root: "steam-workshop", title, text: normMd(`# ${title}\n\n${md}`), facts: [{ label: "页面类型", value: "steam-workshop" }, { label: "已选描述区", value: describeEl(d) }] };
+  }
+  if ((h === "mp.weixin.qq.com" || h.endsWith(".mp.weixin.qq.com")) && /^\/s(?:\/|$)/i.test(url.pathname)) return extractWeChat(doc, url, meta);
+  return undefined;
+}
+
+function extractGitHub(doc: Document, url: URL): PlatRes | undefined {
+  const p = url.pathname;
+  const sub = /\/issues\/\d+(?:\/|$)/i.test(p) ? "github-issue" : /\/pull\/\d+(?:\/|$)/i.test(p) ? "github-pr" : /\/discussions\/\d+(?:\/|$)/i.test(p) ? "github-discussion" : /\/wiki(?:\/|$)/i.test(p) ? "github-wiki" : /\/releases(?:\/tag\/|\/|$)/i.test(p) ? "github-release" : /\/blob\//i.test(p) ? "github-blob" : doc.querySelector("article.markdown-body, .markdown-body.entry-content") ? "github-readme" : "github-markdown";
+  const all = Array.from(doc.querySelectorAll(".markdown-body")).filter((b) => !b.closest("template,[hidden],[aria-hidden='true']") && normWs(b.textContent ?? "").length > 0);
+  if (!all.length) return undefined;
+  const sel = sub === "github-wiki" ? "#wiki-body .markdown-body, .wiki-body .markdown-body" : sub === "github-release" ? ".release-entry .markdown-body, [data-testid='release-body'], .markdown-body" : sub === "github-readme" || sub === "github-blob" ? "article.markdown-body, .markdown-body.entry-content, .Box-body .markdown-body" : ".js-discussion .markdown-body, #discussion_bucket .markdown-body, .discussion-thread .markdown-body, .timeline-comment .markdown-body, .review-comment .markdown-body, .markdown-body";
+  const subB = Array.from(doc.querySelectorAll(sel)).filter((b) => all.includes(b));
+  const picked = (subB.length ? subB : all).filter((b) => b.closest(".timeline-comment,.review-comment,.discussion-comment") || !b.closest(".file,.js-file,.blob-wrapper,.blob-code,.js-diff-progressive-container,[data-testid='diff-file']"));
+  if (!picked.length) return undefined;
+  const first = picked[0], h1 = normWs(first.querySelector("h1")?.textContent ?? ""), hd = normWs(first.querySelector("h1, h2")?.textContent ?? ""), rawT = normWs(doc.title ?? "");
+  const cleanRepo = (v: string) => normWs(v).replace(/\s*\/\s*/gu, "/").split("/").filter(Boolean).at(-1) ?? "";
+  const repoM = rawT.match(/^GitHub\s+-\s+[^/]+\/([^:]+)(?::\s+.*)?$/iu);
+  const docT = repoM?.[1] ? cleanRepo(repoM[1]) : rawT.replace(/\s+\u00b7\s+.*$/u, "").replace(/\s+\|\s+GitHub$/iu, "");
+  const qFirst = (sels: string[]) => { for (const q of sels) { const t = normWs(doc.querySelector(q)?.textContent ?? ""); if (t) return t; } return ""; };
+  const segs = p.split("/").map((s) => { try { return decodeURIComponent(s); } catch { return s; } }).filter(Boolean);
+  let title = "";
+  if (sub === "github-readme") {
+    const r = qFirst(["[data-testid='repository-container-header'] strong[itemprop='name'] a", "[data-testid='repository-container-header'] strong a", "#repository-container-header strong[itemprop='name'] a", "#repository-container-header strong a", "strong[itemprop='name'] a"]);
+    title = (r ? cleanRepo(r) : "") || (!h1 && segs.length >= 2 ? cleanRepo(segs[1]) : "") || h1 || docT || hd;
+  } else if (sub === "github-blob") {
+    const b = qFirst(["[aria-label='Breadcrumbs'] [aria-current='page']", "[data-testid='breadcrumbs'] [aria-current='page']", ".file-navigation .final-path", ".final-path"]);
+    const bi = segs.findIndex((s) => s.toLowerCase() === "blob");
+    title = b || (bi >= 0 && segs.length > bi + 2 ? normWs(segs.at(-1) ?? "") : "") || docT || h1 || hd;
   } else {
-    el.textContent = "";
-    el.appendChild(fragment);
+    const hEl = doc.querySelector("bdi.js-issue-title, .js-issue-title, [data-testid='issue-title'], [data-testid='pull-request-title'], h1 bdi, h1");
+    title = (hEl && !first.contains(hEl) ? normWs(hEl.textContent ?? "") : "") || docT || hd;
+  }
+  title ||= url.hostname;
+  const blocks = picked.map((b, i) => { const md = normMd(nodeToMd(b)); return !md ? "" : picked.length === 1 ? md : `## ${i === 0 ? "正文" : `评论 #${i}`}\n\n${md}`; }).filter(Boolean);
+  if (!blocks.length) return undefined;
+  return { root: "github", title, text: normMd(picked.length === 1 && /^#{1,6}\s+\S/u.test(blocks[0]) ? blocks[0] : [`# ${title}`, ...blocks].join("\n\n")), facts: [{ label: "页面类型", value: sub }, { label: "已加载 Markdown", value: String(all.length) }, { label: "已选 Markdown", value: String(picked.length) }] };
+}
+
+function extractReddit(doc: Document, url: URL): PlatRes | undefined {
+  const postNodes = Array.from(doc.querySelectorAll("shreddit-post")), commentNodes = Array.from(doc.querySelectorAll("shreddit-comment"));
+  const readPT = (p: Element) => normWs(p.getAttribute("post-title") || p.querySelector("[slot='title']")?.textContent || Array.from(p.querySelectorAll("h1, h2")).find((n) => !n.closest("[slot='text-body'], [slot='body'], [slot='comment'], shreddit-post-text-body, .md, .usertext-body"))?.textContent || "");
+  const posts = postNodes.map((p, i) => {
+    const pt = readPT(p), bEl = p.querySelector("[slot='text-body']"), body = bEl ? normMd(nodeToMd(bEl)) : "";
+    if (!pt && !body) return "";
+    const a = normWs(p.getAttribute("author") || p.querySelector("[slot='authorName']")?.textContent || "");
+    const meta = [a ? `作者：${a.startsWith("u/") ? a : `u/${a}`}` : "", p.getAttribute("score") ? `分数：${normWs(p.getAttribute("score")!)}` : "", p.getAttribute("comment-count") ? `评论：${normWs(p.getAttribute("comment-count")!)}` : "", p.querySelector("[slot='post-flair']")?.textContent ? `标签：${normWs(p.querySelector("[slot='post-flair']")!.textContent!)}` : "", (p.getAttribute("content-href") || p.getAttribute("permalink")) ? `链接：${normWs(p.getAttribute("content-href") || p.getAttribute("permalink") || "")}` : ""].filter(Boolean);
+    return [`## ${pt || `Post ${i + 1}`}`, ...(meta.length ? [meta.join(" · ")] : []), ...(body ? ["", body] : [])].join("\n");
+  }).filter(Boolean);
+  const comments = commentNodes.map((c, i) => {
+    const bEl = c.querySelector("[slot='comment'], [slot='body'], [slot='text-body'], .md, .usertext-body");
+    if (!bEl) return "";
+    const clone = bEl.cloneNode(true) as Element; clone.querySelectorAll("shreddit-comment").forEach((n) => n.remove());
+    const body = normMd(nodeToMd(clone));
+    if (!body) return "";
+    const a = normWs(c.getAttribute("author") || c.querySelector("[slot='authorName'], [slot='author']")?.textContent || "");
+    const sc = normWs(c.getAttribute("score") || c.querySelector("[slot='score']")?.textContent || ""), lnk = normWs(c.getAttribute("permalink") || c.getAttribute("content-href") || "");
+    const head = a ? `### #${i + 1} ${a.startsWith("u/") ? a : `u/${a}`}` : `### #${i + 1}`, meta = [sc ? `分数：${sc}` : "", lnk ? `链接：${lnk}` : ""].filter(Boolean).join(" · ");
+    return [head, meta, "", body].filter((l, idx) => idx === 2 || l).join("\n");
+  }).filter(Boolean);
+  if (!posts.length && !comments.length) return undefined;
+  const scopes = doc.querySelectorAll("shreddit-comment-tree, shreddit-more-comments, main");
+  let collapsed = 0;
+  if (scopes.length) {
+    const seen = new Set<Element>();
+    for (const sc of Array.from(scopes)) {
+      if (sc.matches("shreddit-comment-tree, shreddit-more-comments") && !seen.has(sc)) { seen.add(sc); if (REDDIT_COLLAPSED_RE.test(normWs(sc.textContent ?? ""))) collapsed += 1; }
+      for (const n of Array.from(sc.querySelectorAll("button, a, shreddit-more-comments"))) if (!seen.has(n)) { seen.add(n); if (REDDIT_COLLAPSED_RE.test(normWs(n.textContent ?? ""))) collapsed += 1; }
+    }
+  } else collapsed = Array.from(doc.querySelectorAll("button,a,shreddit-comment-tree,shreddit-more-comments")).filter((n) => REDDIT_COLLAPSED_RE.test(normWs(n.textContent ?? ""))).length;
+  const isPost = /^\/r\/[^/]+\/comments\/[^/]+/i.test(url.pathname), pt = postNodes[0] ? readPT(postNodes[0]) : "", dt = normWs(doc.title ?? "");
+  const subM = url.pathname.match(/^\/r\/([^/]+)/i)?.[1], sub = postNodes[0]?.getAttribute("subreddit-prefixed-name") || (subM ? `r/${decodeURIComponent(subM)}` : "");
+  const title = (isPost && (pt || dt)) || sub || dt || url.hostname;
+  return { root: "reddit", title, text: normMd([`# ${title}`, ...posts, ...(comments.length ? ["## 评论", ...comments] : [])].join("\n\n")), facts: [{ label: "页面类型", value: "reddit" }, { label: "已加载帖子", value: String(postNodes.length) }, { label: "已选帖子", value: String(posts.length) }, { label: "已加载评论", value: String(commentNodes.length) }, { label: "已选评论", value: String(comments.length) }, ...(collapsed ? [{ label: "折叠入口", value: String(collapsed) }] : [])] };
+}
+
+function extractDiscourse(doc: Document, url: URL): PlatRes | undefined {
+  const art = doc.querySelectorAll("article[id^='post_']"), nodes = art.length ? art : doc.querySelectorAll(".topic-post");
+  const posts = Array.from(nodes).map((p, i) => {
+    const cooked = p.querySelector(".cooked"), body = cooked ? normMd(nodeToMd(cooked)) : "";
+    if (!body) return "";
+    const a = normWs(p.querySelector("[data-user-card], .topic-meta-data .names .first, .names .first")?.textContent ?? "");
+    const id = p.closest("article[id^='post_']")?.id.replace(/^post_/, "") || String(i + 1);
+    return `${a ? `## #${id} ${a}` : `## #${id}`}\n\n${body}`;
+  }).filter(Boolean);
+  if (!posts.length) return undefined;
+  let title = normWs(doc.querySelector("#topic-title h1 a, #topic-title h1")?.textContent ?? "") || normWs(Array.from(doc.querySelectorAll("h1 .fancy-title, h1")).find((n) => !n.closest(".cooked,.topic-post,article[id^='post_']"))?.textContent ?? "");
+  if (!title) {
+    const norm = normWs(doc.title ?? ""), parts = norm.split(/\s+-\s+/u).map(normWs).filter(Boolean), hn = url.hostname.replace(/^www\./iu, "").toLocaleLowerCase(), hl = hn.split(".")[0]?.replace(/[-_]+/gu, " ") ?? "", sn = (parts.at(-1) ?? "").toLocaleLowerCase();
+    title = parts.length >= 2 && (sn === hn || sn === hl || (hn === "linux.do" && sn === "linux do")) ? (parts.length > 2 ? parts.slice(0, -2).join(" - ") : parts[0] ?? "") : norm;
+  }
+  return { root: "discourse", title: title || url.hostname, text: normMd([`# ${title || url.hostname}`, ...posts].join("\n\n")), facts: [{ label: "页面类型", value: "discourse" }, { label: "已加载帖子", value: String(nodes.length) }, { label: "已选帖子", value: String(posts.length) }] };
+}
+
+function extractXThread(doc: Document, url: URL, meta: DocumentMetaIndex): PlatRes | undefined {
+  const isTop = (el: Element) => !el.parentElement?.closest(ltag(el));
+  const isRec = (t: string) => /^(discover more|relevant people|who to follow|what'?s happening|trending|more posts|you might like|发现更多|相关用户|推荐|趋势|正在发生)/iu.test(t);
+  let tweets: Element[] = [];
+  for (const cell of Array.from(doc.querySelectorAll("[data-testid='cellInnerDiv']"))) {
+    if (isRec(normWs(cell.querySelector("h1, h2, h3, [role='heading']")?.textContent ?? "")) || (!cell.querySelector("article[data-testid='tweet']") && isRec(normWs(cell.textContent ?? "")))) break;
+    const tw = Array.from(cell.querySelectorAll("article[data-testid='tweet']")).find((t) => isTop(t) && Boolean(t.querySelector("[data-testid='tweetText']")));
+    if (tw) tweets.push(tw);
+  }
+  if (!tweets.length) tweets = Array.from(doc.querySelectorAll("article[data-testid='tweet']")).filter((t) => isTop(t) && Boolean(t.querySelector("[data-testid='tweetText']")));
+  const title = findXTitle(doc, url, meta) || normWs(doc.title ?? "") || url.hostname;
+  const posts = tweets.map((tw, i) => {
+    const un = tw.querySelector("[data-testid='User-Name']");
+    let author = "";
+    if (un) {
+      const sp = Array.from(new Set(Array.from(un.querySelectorAll("span")).map((s) => normWs(s.textContent ?? "")).filter(Boolean)));
+      const h = sp.find((s) => s.startsWith("@")) || "", n = sp.find((s) => !s.startsWith("@") && s !== h) || "";
+      author = [n, h].filter(Boolean).join(" ");
+    }
+    const bEl = tw.querySelector("[data-testid='tweetText']");
+    if (!bEl) return "";
+    let body = nodeToMd(bEl);
+    if (i === 0) {
+      const a = normWs(author), hd = a.split(" ").find((p) => p.startsWith("@")) ?? "", an = normWs(a.replace(hd, "")), tl = normWs(title);
+      const eq = (x: string, y: string) => Boolean(y) && x.toLocaleLowerCase() === y.toLocaleLowerCase();
+      const ls = body.split("\n");
+      let st = 0;
+      while (st < ls.length) {
+        const nm = normWs(ls[st].replace(/^#{1,6}\s+/u, "").replace(/^[-*]\s+/u, "").replace(/[*_`]/gu, ""));
+        if (!nm || eq(nm, an) || eq(nm, hd) || eq(nm, a) || eq(nm, tl) || /^\d{1,3}(?:[,\s]\d{3})*$/.test(nm)) st += 1; else break;
+      }
+      if (st > 0) body = ls.slice(st).join("\n");
+    }
+    body = normMd(body);
+    return !body ? "" : `${i === 0 || !author ? `## ${i === 0 ? "推文" : `回复 #${i}`}` : `## 回复 #${i} ${author}`}\n\n${body}`;
+  }).filter(Boolean);
+  if (!posts.length) return undefined;
+  return { root: "x-thread", title, text: normMd([`# ${title}`, ...posts].join("\n\n")), facts: [{ label: "页面类型", value: "x-thread" }, { label: "已加载推文", value: String(doc.querySelectorAll("article[data-testid='tweet'] [data-testid='tweetText']").length) }, { label: "已选推文", value: String(posts.length) }] };
+}
+
+function isWxNoise(el: Element): boolean {
+  if (WX_NOISE_TAGS.has(ltag(el)) || el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
+  const c = el.getAttribute("class") ?? "", id = el.getAttribute("id") ?? "";
+  if ((c && (c.includes("advert") || c.includes("sponsor") || c.includes("recommend"))) || (id && (id.includes("advert") || id.includes("sponsor")))) return true;
+  if (el.hasAttribute("style")) { const st = (el.getAttribute("style") ?? "").toLowerCase().replace(/\s+/g, ""); if (st.includes("display:none") || st.includes("visibility:hidden")) return true; }
+  return false;
+}
+
+function readWxInline(n: Node): string {
+  if (n.nodeType === 3) return n.nodeValue ?? "";
+  if (n.nodeType !== 1 || isWxNoise(n as Element)) return "";
+  if (ltag(n as Element) === "br") return " ";
+  let out = "";
+  for (let c = n.firstChild; c; c = c.nextSibling) out += readWxInline(c);
+  return out;
+}
+
+function readWxMd(n: Node, isRoot = false): string {
+  if (n.nodeType === 3) return normWs(n.nodeValue ?? "");
+  if (n.nodeType !== 1) return "";
+  const el = n as Element;
+  if (!isRoot && isWxNoise(el)) return "";
+  const t = ltag(el);
+  if (t === "h1" || t === "h2" || t === "h3") { const s = normWs(readWxInline(el)); return s ? `${"#".repeat(t.charCodeAt(1) - 48)} ${s}\n` : ""; }
+  if (t === "p") { const s = normWs(readWxInline(el)); return s ? `${s}\n` : ""; }
+  if (t === "li") { const s = normWs(readWxInline(el)); return s ? `- ${s}` : ""; }
+  if (t === "pre" || t === "code") return `\`\`\`\n${el.textContent?.trim() ?? ""}\n\`\`\`\n`;
+  if (t === "br") return "\n";
+  const parts: string[] = [];
+  if (t !== "ul" && t !== "ol" && t !== "blockquote") {
+    let blk = false;
+    for (let c = el.firstElementChild; c; c = c.nextElementSibling) if (WX_BLK_TAGS.has(ltag(c))) { blk = true; break; }
+    if (!blk) { const s = normWs(readWxInline(el)); return s ? `${s}\n` : ""; }
+  }
+  for (let c = el.firstChild; c; c = c.nextSibling) { const p = readWxMd(c); if (p) parts.push(p); }
+  const j = parts.join("\n").trim();
+  return !j ? "" : t === "blockquote" ? `${j.split("\n").map((l) => `> ${l}`).join("\n")}\n` : `${j}\n`;
+}
+
+function extractWeChat(doc: Document, url: URL, meta: DocumentMetaIndex): PlatRes | undefined {
+  const el = doc.querySelector("#js_content, .rich_media_content");
+  if (!el) return undefined;
+  const md = normMd(readWxMd(el, true));
+  if (!md) return undefined;
+  const h = normWs(doc.querySelector("#activity-name, .rich_media_title")?.textContent ?? ""), mt = findMetaTitle(doc, meta), rd = normWs(doc.title ?? "");
+  const title = h || mt || (rd === "微信公众平台" ? "" : rd) || rd || url.hostname;
+  return { root: "wechat", title, text: h && !/^#{1,6}\s+\S/u.test(md) ? normMd(`# ${h}\n\n${md}`) : md, facts: [{ label: "页面类型", value: "wechat" }, { label: "已选正文区", value: describeEl(el) }] };
+}
+
+function cleanXTitle(raw: string): string | undefined {
+  const t = normWs(raw).replace(/\s+[/-]\s+X$/iu, "").trim();
+  if (!t || isXChrome(t) || t.startsWith("@")) return undefined;
+  const c = normWs(t.match(/^[^:：]{1,80}(?:\s+on\s+X|在\s*X\s*上)?\s*[:：]\s*[“"'](.+?)[”"']?$/iu)?.[1] || t);
+  return c && !isXChrome(c) ? c : undefined;
+}
+
+function findXTitle(doc: Document, url: URL, meta?: DocumentMetaIndex): string | undefined {
+  if (!isXHost(url.hostname) || !url.pathname.includes("/status/")) return undefined;
+  const mt = cleanXTitle(findMetaTitle(doc, meta));
+  if (mt) return mt;
+  const art = doc.querySelector("article[data-testid='tweet'], article");
+  if (art) { const h = Array.from(art.querySelectorAll("h1, [role='heading'], [data-testid*='title' i]")).map((n) => cleanXTitle(n.textContent ?? "")).find(Boolean); if (h) return h; }
+  const tw = doc.querySelector("[data-testid='tweetText']");
+  if (!tw) return undefined;
+  const lines: string[] = [];
+  let cur = "";
+  const push = () => { const s = normWs(cur); if (s) lines.push(s); cur = ""; };
+  const walk = (n: Node) => { if (n.nodeType === 3) { cur += n.nodeValue ?? ""; return; } if (n.nodeType !== 1) return; const t = ltag(n as Element); if (t === "br") { push(); return; } for (let c = n.firstChild; c; c = c.nextSibling) walk(c); if (t === "div" || t === "p") push(); };
+  for (let c = tw.firstChild; c; c = c.nextSibling) walk(c);
+  push();
+  return lines[0] ? (lines[0].length > 90 ? `${lines[0].slice(0, 87)}...` : lines[0]) : undefined;
+}
+
+const findMetaTitle = (doc: Document, m?: DocumentMetaIndex): string => normWs(m ? (m.byProperty.get("og:title") || m.byName.get("twitter:title") || m.byName.get("title") || "") : (doc.querySelector<HTMLMetaElement>("meta[property='og:title'], meta[name='twitter:title'], meta[name='title']")?.content ?? ""));
+const isPlaceholderH = (t: string) => /^(untitled|new (prompt|chat|document|conversation|note))\b/i.test(t);
+
+function findTitle(root: Element, doc: Document, url: URL, meta: DocumentMetaIndex, snap: DomSnap): string {
+  const xt = findXTitle(doc, url, meta);
+  if (xt) return xt;
+  const firstAlive = (tag: string) => { const list = root.getElementsByTagName(tag); for (let i = 0; i < list.length; i += 1) { const idx = snap.index.get(list[i]); if (idx === undefined || snap.alive[idx]) return normWs(readAliveText(list[i], snap)); } return ""; };
+  const h1 = firstAlive("h1"); if (h1 && !isPlaceholderH(h1)) return h1;
+  const mt = findMetaTitle(doc, meta); if (mt && !isPlaceholderH(mt)) return mt;
+  const dt = normWs(doc.title ?? ""); if (dt) return dt;
+  const h2 = firstAlive("h2"); if (h2 && !isPlaceholderH(h2)) return h2;
+  return url.hostname;
+}
+
+function nodeToMd(node: Node, snap?: DomSnap): string {
+  if (node.nodeType === 3) return normWs(node.nodeValue ?? "");
+  if (node.nodeType !== 1) return "";
+  const el = node as Element, idx = snap?.index.get(el);
+  if (idx !== undefined && !snap!.alive[idx]) return "";
+  const tag = idx !== undefined ? snap!.tag[idx] : ltag(el), rd = () => (snap ? readAliveText(el, snap) : (el.textContent ?? ""));
+  if (tag === "h1" || tag === "h2" || tag === "h3") return `${"#".repeat(tag.charCodeAt(1) - 48)} ${normWs(rd())}\n`;
+  if (tag === "p") return `${normWs(rd())}\n`;
+  if (tag === "li") return `- ${normWs(rd())}`;
+  if (tag === "pre" || tag === "code") return `\`\`\`\n${rd().trim()}\n\`\`\`\n`;
+  if (tag === "br") return "\n";
+  const parts: string[] = [];
+  for (let c = el.firstChild; c; c = c.nextSibling) { const p = nodeToMd(c, snap); if (p) parts.push(p); }
+  if (tag === "ul" || tag === "ol") return `${parts.join("\n")}\n`;
+  if (tag === "blockquote") return `${parts.join("\n").trim().split("\n").map((l) => `> ${l}`).join("\n")}\n`;
+  const j = parts.join(tag.charCodeAt(0) === 104 ? "" : "\n").trim();
+  return j ? `${j}\n` : "";
+}
+
+const mdToPlain = (md: string): string => normWs(md.replace(/```[^\n]*\n([\s\S]*?)\n```/gu, "$1").replace(/^(?:#{1,6}\s+|\s*[-*]\s+|\s*\d+[.)]\s+|>\s?)/gmu, "").replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1").replace(/[*_`]/gu, ""));
+
+function platformDiag(doc: Document, p: SourcePayload, rootName: string, facts: SourceExtractionStageFact[] = []): ReadableExtractionDiagnostics {
+  const root = doc.body ?? doc.documentElement;
+  let bLen = 0;
+  if (root) {
+    if (!root.getElementsByTagName("script").length && !root.getElementsByTagName("style").length && !root.getElementsByTagName("noscript").length) bLen = normLen(root.textContent ?? "");
+    else {
+      const walk = (n: Node) => { for (let c = n.firstChild; c; c = c.nextSibling) { if (c.nodeType === 3) { const l = normLen(c.nodeValue ?? ""); if (l > 0) bLen += bLen > 0 ? l + 1 : l; } else if (c.nodeType === 1) { const t = (c as Element).tagName; if (t !== "SCRIPT" && t !== "STYLE" && t !== "NOSCRIPT") walk(c); } } };
+      walk(root);
+    }
+  }
+  return { bodyTextLength: bLen, selectedTextLength: normLen(p.text), selectedRoot: rootName, candidateCount: 0, candidates: [], mergedBlockCount: 1, facts, removedNodeCounts: Object.fromEntries(BP_KEYS.map((k) => [k, 0])) as Record<BoilerplateGroupKey, number> };
+}
+
+function describeEl(el: Element): string {
+  let cls = "";
+  for (let i = 0; i < el.classList.length && i < 3; i += 1) cls += `.${el.classList[i]}`;
+  return `${ltag(el)}${el.id ? `#${el.id}` : ""}${cls}`;
+}
+
+function extractSchemaOrg(doc: Document, minW = 0): { text: string; title: string } | undefined {
+  const scripts = doc.getElementsByTagName("script"), items: unknown[] = [];
+  for (let i = 0; i < scripts.length; i += 1) {
+    if (scripts[i].getAttribute("type") !== "application/ld+json") continue;
+    try {
+      const parsed = JSON.parse((scripts[i].textContent ?? "").replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "").replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1").trim()) as unknown;
+      if (parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>)["@graph"])) items.push(...((parsed as Record<string, unknown>)["@graph"] as unknown[]));
+      else items.push(parsed);
+    } catch { /* ignore */ }
+  }
+  const find = (v: unknown, d = 0): { text: string; title: string } | undefined => {
+    if (!v || d > 10) return undefined;
+    for (const it of Array.isArray(v) ? v : [v]) {
+      if (Array.isArray(it)) { const h = find(it, d + 1); if (h) return h; continue; }
+      if (!it || typeof it !== "object") continue;
+      const o = it as Record<string, unknown>, tv = typeof o.text === "string" ? o.text : typeof o.articleBody === "string" ? o.articleBody : "";
+      if (tv.trim()) return { text: tv, title: typeof o.headline === "string" ? o.headline : "" };
+      if (Array.isArray(o["@graph"])) { const h = find(o["@graph"], d + 1); if (h) return h; }
+    }
+    return undefined;
+  };
+  const found = items.length ? find(items) : undefined;
+  if (!found || (minW > 0 && countNonWs(found.text) <= minW)) return undefined;
+  let plain = found.text;
+  if (plain.includes("<")) plain = plain.replace(/<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ");
+  if (plain.includes("&")) plain = decodeXmlText(plain);
+  return { text: normWs(plain), title: found.title };
+}
+
+function flattenShadows(liveRoot: Element, cloneRoot: Element, doc: Document): void {
+  const liveEls = Array.from(liveRoot.querySelectorAll("*")), cloneEls = Array.from(cloneRoot.querySelectorAll("*"));
+  if (liveEls.length !== cloneEls.length) return;
+  for (let i = liveEls.length - 1; i >= 0; i -= 1) {
+    const html = (liveEls[i] as Element & { shadowRoot?: ShadowRoot }).shadowRoot?.innerHTML;
+    if (!html || !cloneEls[i]) continue;
+    const tpl = doc.createElement("template");
+    setTrustedInnerHTML(tpl, html);
+    if (cloneEls[i].tagName.includes("-")) { const d = doc.createElement("div"); d.appendChild(tpl.content); cloneEls[i].parentNode?.replaceChild(d, cloneEls[i]); }
+    else { cloneEls[i].textContent = ""; cloneEls[i].appendChild(tpl.content); }
   }
 }

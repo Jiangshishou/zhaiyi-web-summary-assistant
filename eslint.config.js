@@ -6,7 +6,7 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    ignores: ["dist/**", "release/**", "node_modules/**", ".tmp/**"]
+    ignores: ["dist/**", "release/**", "node_modules/**", ".tmp/**", "src/liquid-glass/upstream/**"]
   },
   {
     files: ["src/**/*.ts", "tests/**/*.ts", "vite.config.ts"],

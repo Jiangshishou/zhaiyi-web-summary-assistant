@@ -1,403 +1,205 @@
-import { calculateVelocity, animatePanelMomentum, rubberbandClamp, stopPanelAnimation } from "./springAnimations";
+import {
+  PANEL_DRAG_MARGIN, animatePanelMomentum, animateSpringTransform, calculateVelocity,
+  readCurrentTransformOffset, resolveDragBounds, rubberbandClamp, stopPanelAnimation
+} from "./springAnimations";
 import { clamp, prefersReducedMotion } from "./panelDom";
-import { animate } from "motion";
 
-export interface PanelGeometryOptions {
-  element: HTMLElement;
-  root: ShadowRoot;
-  onPersist: () => void;
-}
-
-interface PointerGestureState {
-  pointerId: number;
-  captureTarget: HTMLElement;
-}
-
+export interface PanelGeometryOptions { element: HTMLElement; root: ShadowRoot; onPersist: () => void; onResize?: () => void; }
+interface PointerGestureState { pointerId: number; captureTarget: HTMLElement; startX: number; startY: number; }
 interface DragState extends PointerGestureState {
-  startX: number;
-  startY: number;
-  left: number;
-  top: number;
-  nextLeft: number;
-  nextTop: number;
-  moved: boolean;
-  // Apple Design § Velocity handoff — track position/time history
-  history: Array<{ x: number; y: number; time: number }>;
-  // Cache panel dimensions to avoid reflow on every handleDrag
-  panelWidth: number;
-  panelHeight: number;
-  // Track raw (unclamped) position to detect rubberband
-  rawLeft: number;
-  rawTop: number;
-  // Apple Design § Reduced motion — decided once per gesture
-  reducedMotion: boolean;
+  left: number; top: number; nextLeft: number; nextTop: number; rawLeft: number; rawTop: number;
+  moved: boolean; history: Array<{ x: number; y: number; time: number }>; panelWidth: number; panelHeight: number; reducedMotion: boolean;
 }
-
 type ResizeEdge = "left" | "right" | "bottom";
+interface ResizeState extends PointerGestureState { edge: ResizeEdge; startWidth: number; startHeight: number; startLeft: number; }
 
-interface ResizeState extends PointerGestureState {
-  edge: ResizeEdge;
-  startX: number;
-  startY: number;
-  startWidth: number;
-  startHeight: number;
-  startLeft: number;
-}
+const DRAG_IGNORE_SELECTOR = "button, select, label, input, textarea, a, summary, [role='button'], [role='option'], [role='switch']";
+const STOP_EVENTS = ["pointerup", "pointercancel", "blur"] as const;
 
-/**
- * Pointer drag + edge resize (left/right/bottom).
- * Owns all geometry state so the panel class stays free of drag/resize bookkeeping.
- */
 export class PanelGeometryController {
   private readonly element: HTMLElement;
   private readonly root: ShadowRoot;
   private readonly onPersist: () => void;
+  private readonly onResize?: () => void;
   private dragging?: DragState;
   private resizing?: ResizeState;
   private userResizedHeight = false;
+  private cachedRect?: DOMRect;
+  private cachedRectAt = 0;
+  private lastCursor = "";
 
   constructor(options: PanelGeometryOptions) {
     this.element = options.element;
     this.root = options.root;
     this.onPersist = options.onPersist;
+    this.onResize = options.onResize;
   }
 
-  get userResizedPanelHeight(): boolean {
-    return this.userResizedHeight;
-  }
+  get userResizedPanelHeight(): boolean { return this.userResizedHeight; }
 
   startDrag(event: Event): void {
     const pointer = event as PointerEvent;
-    if (this.dragging || this.resizing) return;
-    if ((pointer.target as HTMLElement).closest("button, select, label, input, textarea, a, summary, [role='button'], [role='option'], [role='switch']")) return;
-
-    const captureTarget = pointer.currentTarget instanceof HTMLElement
-      ? pointer.currentTarget
-      : pointer.target instanceof HTMLElement
-        ? pointer.target
-        : this.element;
-    const pointerId = readPointerId(pointer);
-
-    // Cache panel dimensions to avoid reflow on every handleDrag
-    const panelWidth = this.element.offsetWidth || 400;
-    const panelHeight = this.element.offsetHeight || 600;
-
+    if (this.dragging || this.resizing || (pointer.target as HTMLElement).closest(DRAG_IGNORE_SELECTOR)) return;
+    this.cachedRect = undefined;
+    const captureTarget = pointer.currentTarget instanceof HTMLElement ? pointer.currentTarget
+      : pointer.target instanceof HTMLElement ? pointer.target : this.element;
+    const { offsetLeft: left, offsetTop: top } = this.element;
     this.dragging = {
-      pointerId,
-      captureTarget,
-      startX: pointer.clientX,
-      startY: pointer.clientY,
-      left: this.element.offsetLeft,
-      top: this.element.offsetTop,
-      nextLeft: this.element.offsetLeft,
-      nextTop: this.element.offsetTop,
-      moved: false,
-      history: [{ x: pointer.clientX, y: pointer.clientY, time: performance.now() }],
-      panelWidth,
-      panelHeight,
-      rawLeft: this.element.offsetLeft,
-      rawTop: this.element.offsetTop,
-      reducedMotion: prefersReducedMotion()
+      pointerId: typeof pointer.pointerId === "number" ? pointer.pointerId : 0, captureTarget,
+      startX: pointer.clientX, startY: pointer.clientY, left, top, nextLeft: left, nextTop: top, rawLeft: left, rawTop: top,
+      moved: false, history: [{ x: pointer.clientX, y: pointer.clientY, time: performance.now() }],
+      panelWidth: this.element.offsetWidth || 400, panelHeight: this.element.offsetHeight || 600, reducedMotion: prefersReducedMotion()
     };
     this.element.style.willChange = "transform";
-    try {
-      captureTarget.setPointerCapture?.(pointerId);
-    } catch {
-      // Pointer capture can fail when the target is already detached.
-    }
+    this.root.querySelector(".panel")?.classList.add("is-dragging");
+    this.toggleGesture(this.dragging, this.handleDrag, this.stopDrag, true);
+  }
 
-    window.addEventListener("pointermove", this.handleDrag);
-    window.addEventListener("pointerup", this.stopDrag);
-    window.addEventListener("pointercancel", this.stopDrag);
-    window.addEventListener("blur", this.stopDrag);
-    captureTarget.addEventListener("lostpointercapture", this.stopDrag);
+  private dragBounds(d: DragState) {
+    return { x: resolveDragBounds(window.innerWidth, d.panelWidth), y: resolveDragBounds(window.innerHeight, d.panelHeight) };
+  }
+
+  private commitPosition(left: number, top: number): void {
+    const s = this.element.style;
+    s.left = `${left}px`; s.top = `${top}px`; s.right = "auto"; s.transform = "";
   }
 
   private readonly handleDrag = (event: PointerEvent): void => {
-    if (!this.dragging || !matchesPointer(event, this.dragging.pointerId)) return;
-
-    // Apple Design § Rubber-banding — soft boundaries instead of hard clamp
-    const rawLeft = this.dragging.left + event.clientX - this.dragging.startX;
-    const rawTop = this.dragging.top + event.clientY - this.dragging.startY;
-
-    // Use cached panel dimensions to calculate correct boundaries
-    const maxLeft = window.innerWidth - this.dragging.panelWidth - 8;
-    const maxTop = window.innerHeight - this.dragging.panelHeight - 8;
-    // Rubberband dimension should be the draggable range, not the full viewport
-    const draggableWidth = maxLeft - 8;
-    const draggableHeight = maxTop - 8;
-    // Apple Design § Reduced motion — hard clamp instead of rubber-banding
-    const nextLeft = this.dragging.reducedMotion
-      ? clamp(rawLeft, 8, maxLeft)
-      : rubberbandClamp(rawLeft, 8, maxLeft, draggableWidth);
-    const nextTop = this.dragging.reducedMotion
-      ? clamp(rawTop, 8, maxTop)
-      : rubberbandClamp(rawTop, 8, maxTop, draggableHeight);
-
-    this.dragging.rawLeft = rawLeft;
-    this.dragging.rawTop = rawTop;
-    this.dragging.nextLeft = nextLeft;
-    this.dragging.nextTop = nextTop;
-    this.dragging.moved = this.dragging.moved || nextLeft !== this.dragging.left || nextTop !== this.dragging.top;
-    this.element.style.transform = `translate3d(${nextLeft - this.dragging.left}px, ${nextTop - this.dragging.top}px, 0)`;
-
-    // Apple Design § Velocity handoff — track last ~100ms for velocity calc
+    const d = this.dragging;
+    if (!d || !matchesPointer(event, d.pointerId)) return;
+    const rawLeft = d.left + event.clientX - d.startX, rawTop = d.top + event.clientY - d.startY;
+    const { x, y } = this.dragBounds(d);
+    const nextLeft = d.reducedMotion ? clamp(rawLeft, x.min, x.max) : rubberbandClamp(rawLeft, x.min, x.max, x.max - x.min);
+    const nextTop = d.reducedMotion ? clamp(rawTop, y.min, y.max) : rubberbandClamp(rawTop, y.min, y.max, y.max - y.min);
+    d.rawLeft = rawLeft; d.rawTop = rawTop; d.nextLeft = nextLeft; d.nextTop = nextTop;
+    d.moved = d.moved || nextLeft !== d.left || nextTop !== d.top;
+    this.element.style.transform = `translate3d(${nextLeft - d.left}px, ${nextTop - d.top}px, 0)`;
     const now = performance.now();
-    this.dragging.history.push({ x: event.clientX, y: event.clientY, time: now });
-    // Keep only recent history (last 5 points or 100ms window)
-    while (this.dragging.history.length > 5 || (this.dragging.history.length > 1 && now - this.dragging.history[0].time > 100)) {
-      this.dragging.history.shift();
-    }
+    d.history.push({ x: event.clientX, y: event.clientY, time: now });
+    while (d.history.length > 5 || (d.history.length > 1 && now - d.history[0].time > 100)) d.history.shift();
   };
 
   private readonly stopDrag = (event?: Event): void => {
-    const dragging = this.dragging;
-    if (!dragging || !matchesPointer(event, dragging.pointerId)) return;
-    window.removeEventListener("pointermove", this.handleDrag);
-    window.removeEventListener("pointerup", this.stopDrag);
-    window.removeEventListener("pointercancel", this.stopDrag);
-    window.removeEventListener("blur", this.stopDrag);
-    dragging.captureTarget.removeEventListener("lostpointercapture", this.stopDrag);
-
-    // Clear willChange immediately when drag stops
+    const d = this.dragging;
+    if (!d || !matchesPointer(event, d.pointerId)) return;
+    this.toggleGesture(d, this.handleDrag, this.stopDrag, false);
     this.element.style.willChange = "";
-
-    if (dragging.moved) {
-      // Apple Design § Velocity handoff + momentum projection
-      const { vx, vy } = calculateVelocity(dragging.history);
-      const velocityThreshold = 50; // px/s
-
-      // Check if user dragged past bounds (rubberband was active)
-      const maxLeft = window.innerWidth - dragging.panelWidth - 8;
-      const maxTop = window.innerHeight - dragging.panelHeight - 8;
-      const wasRubberbanded = dragging.rawLeft < 8 || dragging.rawLeft > maxLeft ||
-                              dragging.rawTop < 8 || dragging.rawTop > maxTop;
-
-      // Rubberband snap-back: always animate to bounds, ignore velocity
-      if (wasRubberbanded) {
+    this.root.querySelector(".panel")?.classList.remove("is-dragging");
+    if (d.moved) {
+      const { vx, vy } = calculateVelocity(d.history);
+      const { x, y } = this.dragBounds(d);
+      const over = d.rawLeft < x.min || d.rawLeft > x.max || d.rawTop < y.min || d.rawTop > y.max;
+      if (over) {
         stopPanelAnimation(this.element);
-
-        // Clamp to exact bounds
-        const targetLeft = Math.max(8, Math.min(dragging.nextLeft, maxLeft));
-        const targetTop = Math.max(8, Math.min(dragging.nextTop, maxTop));
-
-        if (dragging.reducedMotion) {
-          // Apple Design § Reduced motion — land on the bounds, no spring
-          this.element.style.left = `${targetLeft}px`;
-          this.element.style.top = `${targetTop}px`;
-          this.element.style.right = "auto";
-          this.element.style.transform = "";
-          this.element.style.willChange = "";
-          this.onPersist();
+        const tl = clamp(d.nextLeft, x.min, x.max), tt = clamp(d.nextTop, y.min, y.max);
+        if (d.reducedMotion) {
+          this.commitPosition(tl, tt); this.onPersist();
         } else {
-          // Set element position to current rubberbanded position
-          this.element.style.left = `${dragging.nextLeft}px`;
-          this.element.style.top = `${dragging.nextTop}px`;
-          this.element.style.right = "auto";
-          this.element.style.transform = "";
-
-          // Animate from rubberbanded position to target bounds
-          const deltaX = targetLeft - dragging.nextLeft;
-          const deltaY = targetTop - dragging.nextTop;
-
-          const controls = animate(
-            this.element,
-            { transform: `translate3d(${deltaX}px, ${deltaY}px, 0)` },
-            {
-              type: "spring",
-              bounce: 0,
-              duration: 0.35
-            }
-          );
-
-          controls.finished.then(() => {
-            // Batch style updates to avoid flash
-            requestAnimationFrame(() => {
-              this.element.style.left = `${targetLeft}px`;
-              this.element.style.top = `${targetTop}px`;
-              this.element.style.right = "auto";
-              this.element.style.transform = "";
-              this.element.style.willChange = "";
-              this.onPersist();
-            });
-          }).catch(() => {
-            // Animation interrupted - commit current position
-            const computed = getComputedStyle(this.element);
-            const matrix = new DOMMatrix(computed.transform);
-            requestAnimationFrame(() => {
-              this.element.style.left = `${dragging.nextLeft + matrix.m41}px`;
-              this.element.style.top = `${dragging.nextTop + matrix.m42}px`;
-              this.element.style.right = "auto";
-              this.element.style.transform = "";
-              this.element.style.willChange = "";
-              this.onPersist();
-            });
+          this.commitPosition(d.nextLeft, d.nextTop);
+          const snap = (l: number, t: number) => requestAnimationFrame(() => {
+            this.commitPosition(l, t); this.element.style.willChange = ""; this.cachedRect = undefined; this.onPersist();
           });
+          animateSpringTransform(this.element, { x: 0, y: 0, scale: 1 }, { x: tl - d.nextLeft, y: tt - d.nextTop, scale: 1 }, { duration: 0.35 }).finished.then(
+            () => snap(tl, tt),
+            () => { const off = readCurrentTransformOffset(this.element); snap(d.nextLeft + off.x, d.nextTop + off.y); }
+          );
         }
-      } else if (Math.abs(vx) > velocityThreshold || Math.abs(vy) > velocityThreshold) {
-        // Has momentum — animate with spring + velocity
-        this.element.style.left = `${dragging.nextLeft}px`;
-        this.element.style.top = `${dragging.nextTop}px`;
-        this.element.style.right = "auto";
-        this.element.style.transform = "";
-
-        animatePanelMomentum(
-          this.element,
-          dragging.nextLeft,
-          dragging.nextTop,
-          vx,
-          vy,
-          dragging.panelWidth,
-          dragging.panelHeight,
-          () => {
-            this.element.style.willChange = "";
-            this.onPersist();
-          },
-          dragging.reducedMotion
-        );
+      } else if (Math.abs(vx) > 50 || Math.abs(vy) > 50) {
+        this.commitPosition(d.nextLeft, d.nextTop);
+        animatePanelMomentum(this.element, d.nextLeft, d.nextTop, vx, vy, d.panelWidth, d.panelHeight, () => {
+          this.element.style.willChange = ""; this.cachedRect = undefined; this.onPersist();
+        }, d.reducedMotion);
       } else {
-        // No momentum — instant commit
-        this.element.style.left = `${dragging.nextLeft}px`;
-        this.element.style.top = `${dragging.nextTop}px`;
-        this.element.style.right = "auto";
-        this.element.style.transform = "";
-        this.element.style.willChange = "";
-        this.onPersist();
+        this.commitPosition(d.nextLeft, d.nextTop); this.onPersist();
       }
     } else {
       this.element.style.transform = "";
-      this.element.style.willChange = "";
     }
-
     this.dragging = undefined;
-    try {
-      dragging.captureTarget.releasePointerCapture?.(dragging.pointerId);
-    } catch {
-      // Capture may already be gone after pointercancel/lostpointercapture.
-    }
+    this.cachedRect = undefined;
   };
 
   updateResizeCursor(event: PointerEvent): void {
     if (this.dragging || this.resizing) return;
-    const edge = resolveResizeEdge(this.element.getBoundingClientRect(), event.clientX, event.clientY);
-    this.root.querySelector(".panel")?.classList.remove("resize-right");
-
-    if (edge === "left" || edge === "right") {
-      this.element.style.cursor = "ew-resize";
-    } else if (edge === "bottom") {
-      this.element.style.cursor = "ns-resize";
-    } else {
-      this.element.style.cursor = "";
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const c = this.cachedRect;
+    if (c && now - this.cachedRectAt < 100 && (event.clientX < c.left - 24 || event.clientX > c.right + 24 || event.clientY < c.top - 24 || event.clientY > c.bottom + 24)) {
+      this.setCursor(""); return;
     }
+    const rect = this.element.getBoundingClientRect();
+    this.cachedRect = rect; this.cachedRectAt = now;
+    const edge = resolveResizeEdge(rect, event.clientX, event.clientY);
+    this.setCursor(edge === "left" || edge === "right" ? "ew-resize" : edge === "bottom" ? "ns-resize" : "");
+  }
+
+  private setCursor(next: string): void {
+    if (next === this.lastCursor && this.element.style.cursor === next) return;
+    this.lastCursor = next; this.element.style.cursor = next;
   }
 
   startResize(event: PointerEvent): void {
     if (this.dragging || this.resizing) return;
-
     const rect = this.element.getBoundingClientRect();
+    this.cachedRect = rect;
     const edge = resolveResizeEdge(rect, event.clientX, event.clientY);
     if (!edge) return;
-
-    event.preventDefault();
-    event.stopPropagation();
-
-    const pointerId = readPointerId(event);
-
+    event.preventDefault(); event.stopPropagation();
     this.resizing = {
-      pointerId,
-      captureTarget: this.element,
-      edge,
-      startX: event.clientX,
-      startY: event.clientY,
-      startWidth: rect.width,
-      startHeight: rect.height,
-      startLeft: rect.left
+      pointerId: typeof event.pointerId === "number" ? event.pointerId : 0, captureTarget: this.element,
+      edge, startX: event.clientX, startY: event.clientY, startWidth: rect.width, startHeight: rect.height, startLeft: rect.left
     };
-
-    this.bindResizeLifecycle(this.resizing);
+    this.toggleGesture(this.resizing, this.handleResize, this.stopResize, true);
   }
 
   private readonly handleResize = (event: PointerEvent): void => {
-    if (!this.resizing || !matchesPointer(event, this.resizing.pointerId)) return;
-
-    const deltaX = event.clientX - this.resizing.startX;
-    const deltaY = event.clientY - this.resizing.startY;
-
-    if (this.resizing.edge === "left") {
-      // Keep right edge fixed: grow width = move left edge left, shrink = move right.
-      const newWidth = Math.max(300, Math.min(600, this.resizing.startWidth - deltaX));
-      const widthDelta = this.resizing.startWidth - newWidth;
-      const newLeft = this.resizing.startLeft + widthDelta;
-      this.element.style.width = `${newWidth}px`;
+    const r = this.resizing;
+    if (!r || !matchesPointer(event, r.pointerId)) return;
+    const dx = event.clientX - r.startX, dy = event.clientY - r.startY;
+    if (r.edge === "left") {
+      const rightEdge = r.startLeft + r.startWidth;
+      const newLeft = Math.max(PANEL_DRAG_MARGIN, rightEdge - clamp(r.startWidth - dx, 300, 600));
+      this.element.style.width = `${clamp(rightEdge - newLeft, 300, 600)}px`;
       this.element.style.left = `${newLeft}px`;
       this.element.style.right = "auto";
-    } else if (this.resizing.edge === "right") {
-      const newWidth = Math.max(300, Math.min(600, this.resizing.startWidth + deltaX));
-      this.element.style.width = `${newWidth}px`;
-    } else if (this.resizing.edge === "bottom") {
-      const newHeight = Math.max(400, Math.min(window.innerHeight - 40, this.resizing.startHeight + deltaY));
-      this.element.style.height = `${newHeight}px`;
+    } else if (r.edge === "right") {
+      this.element.style.width = `${clamp(r.startWidth + dx, 300, 600)}px`;
+    } else {
+      const maxH = Math.max(120, window.innerHeight - 40);
+      this.element.style.height = `${clamp(r.startHeight + dy, Math.min(400, maxH), maxH)}px`;
       this.userResizedHeight = true;
     }
+    this.onResize?.();
   };
 
   private readonly stopResize = (event?: Event): void => {
-    const resizing = this.resizing;
-    if (!resizing || !matchesPointer(event, resizing.pointerId)) return;
-    window.removeEventListener("pointermove", this.handleResize);
-    window.removeEventListener("pointerup", this.stopResize);
-    window.removeEventListener("pointercancel", this.stopResize);
-    window.removeEventListener("blur", this.stopResize);
-    resizing.captureTarget.removeEventListener("lostpointercapture", this.stopResize);
-    this.resizing = undefined;
-    try {
-      resizing.captureTarget.releasePointerCapture?.(resizing.pointerId);
-    } catch {
-      // Capture may already be gone after pointercancel/lostpointercapture.
-    }
-    this.element.style.cursor = "";
+    const r = this.resizing;
+    if (!r || !matchesPointer(event, r.pointerId)) return;
+    this.toggleGesture(r, this.handleResize, this.stopResize, false);
+    this.resizing = undefined; this.cachedRect = undefined; this.setCursor("");
     this.root.querySelector(".panel")?.classList.remove("resize-right");
+    this.onResize?.();
   };
 
-  private bindResizeLifecycle(resizing: ResizeState): void {
-    try {
-      resizing.captureTarget.setPointerCapture?.(resizing.pointerId);
-    } catch {
-      // Pointer capture can fail when the target is already detached.
-    }
-    window.addEventListener("pointermove", this.handleResize);
-    window.addEventListener("pointerup", this.stopResize);
-    window.addEventListener("pointercancel", this.stopResize);
-    window.addEventListener("blur", this.stopResize);
-    resizing.captureTarget.addEventListener("lostpointercapture", this.stopResize);
+  private toggleGesture(state: PointerGestureState, onMove: (e: PointerEvent) => void, onStop: (e?: Event) => void, bind: boolean): void {
+    const winOp = bind ? "addEventListener" : "removeEventListener";
+    if (bind) { try { state.captureTarget.setPointerCapture?.(state.pointerId); } catch { /* detached */ } }
+    window[winOp]("pointermove", onMove as EventListener);
+    for (const ev of STOP_EVENTS) window[winOp](ev, onStop);
+    state.captureTarget[winOp]("lostpointercapture", onStop);
+    if (!bind) { try { state.captureTarget.releasePointerCapture?.(state.pointerId); } catch { /* released */ } }
   }
 }
 
-
-function readPointerId(event: PointerEvent): number {
-  return typeof event.pointerId === "number" ? event.pointerId : 0;
-}
-
 function matchesPointer(event: Event | undefined, pointerId: number): boolean {
-  if (!event) return true;
-  const eventPointerId = (event as PointerEvent).pointerId;
-  return typeof eventPointerId !== "number" || eventPointerId === pointerId;
+  const id = (event as PointerEvent | undefined)?.pointerId;
+  return !event || typeof id !== "number" || id === pointerId;
 }
 
-/**
- * 可缩放边的命中判定——光标提示与缩放启动的唯一来源。
- * 优先级：左 > 右 > 下（重叠区域取前者），与重构前两处副本的三元链语义一致。
- */
 function resolveResizeEdge(rect: DOMRect, clientX: number, clientY: number): ResizeEdge | undefined {
-  const edgeHitPx = 12;
-  const rightEdgeHitPx = 24;
-  const outsideGutterPx = 6;
-  const x = clientX - rect.left;
-  const y = clientY - rect.top;
-  const withinVerticalBounds = y >= 0 && y <= rect.height + outsideGutterPx;
-
-  if (withinVerticalBounds && x >= -outsideGutterPx && x <= edgeHitPx) return "left";
-  if (withinVerticalBounds && x >= rect.width - rightEdgeHitPx && x <= rect.width + outsideGutterPx) return "right";
-  if (x >= 0 && x <= rect.width && y >= rect.height - edgeHitPx && y <= rect.height + outsideGutterPx) return "bottom";
+  const x = clientX - rect.left, y = clientY - rect.top;
+  const inY = y >= 0 && y <= rect.height + 6;
+  if (inY && x >= -6 && x <= 12) return "left";
+  if (inY && x >= rect.width - 24 && x <= rect.width + 6) return "right";
+  if (x >= 0 && x <= rect.width && y >= rect.height - 12 && y <= rect.height + 6) return "bottom";
   return undefined;
 }

@@ -1,6 +1,6 @@
 {
   "name": "zhaiyi-web-summary-assistant",
-  "version": "1.0",
+  "version": "1.1",
   "private": true,
   "description": "摘意 — 在网页上生成结构化摘要的 Chrome/Edge MV3 扩展。",
   "license": "MIT",
@@ -21,7 +21,7 @@
     "test": "vitest run",
     "diagnose:chrome": "node scripts/diagnose-chrome-extension.mjs",
     "prune:dist-icons": "node scripts/prune-dist-icons.mjs",
-    "build:content": "esbuild src/content/index.ts --bundle --minify --format=iife --target=es2022 --jsx=automatic --loader:.css=text --alias:fs=./src/shims/emptyNodeModule.ts --alias:path=./src/shims/emptyNodeModule.ts --outfile=dist/assets/content.js",
+    "build:content": "node scripts/build-content.mjs",
     "build": "npm run clean && tsc --noEmit && vite build && npm run build:content && npm run prune:dist-icons",
     "test:jank": "vitest run tests/summary-stream-jank.perf.test.ts"
   },
@@ -34,6 +34,7 @@
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.27.3",
     "eslint": "^9.39.1",
+    "fast-check": "^4.11.0",
     "globals": "^16.5.0",
     "jsdom": "^27.2.0",
     "typescript": "^5.9.3",
@@ -44,8 +45,13 @@
   "dependencies": {
     "@base-ui/react": "^1.9.0",
     "@mozilla/readability": "^0.6.0",
+    "@ui-sdk/core": "^0.1.0-beta.24",
+    "@ui-sdk/web": "^0.1.0-beta.23",
+    "defuddle": "^0.19.13",
+    "kubai-icons": "^0.30.0",
     "motion": "^12.42.2",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "turndown": "^7.2.5"
   }
 }

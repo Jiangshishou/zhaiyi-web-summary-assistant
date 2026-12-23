@@ -1,131 +1,59 @@
 import { escapeHtml } from "./htmlEscape";
 
-// 轻量 Markdown 渲染器：仅覆盖正文视图需要的子集（标题/列表/引用/代码块/行内样式/链接）。
-// 不做完整 CommonMark 解析——正文来源是受控的（GitHub/Reddit/Discourse/X 原生 Markdown + 通用提取），
-// 渲染器只负责把结构元素映射为语义 HTML，交由 CSS 呈现。
+const INLINE_RE = /[`[*]/, BOLD_RE = /\*\*([^*]+)\*\*/g, ITALIC_RE = /(^|[^*])\*([^*\n]+)\*/g;
+const HEAD_RE = /^(#{1,6})\s+(.*)/, HR_RE = /^\s*(---|\*\*\*|___)\s*$/, QUOTE_RE = /^\s*>\s?/, UL_RE = /^\s*[-*+]\s+/, OL_RE = /^\s*\d+[.)]\s+/;
+const formatEm = (raw: string): string => { const e = escapeHtml(raw); return e.includes("*") ? e.replace(BOLD_RE, "<strong>$1</strong>").replace(ITALIC_RE, "$1<em>$2</em>") : e; };
 
 function inline(text: string): string {
-  let t = escapeHtml(text);
-  // 行内代码（先处理，避免内部标记被二次处理）
-  t = t.replace(/`([^`]+)`/g, (_m, c: string) => `<code>${c}</code>`);
-  // 链接 [text](url)
-  t = t.replace(/\[([^[\]]+)\]\(([^()\s]+)\)/g, (_m, label: string, url: string) => {
-    const safeUrl = /^https?:\/\//i.test(url) ? url : "#";
-    return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer">${label}</a>`;
-  });
-  // 加粗 **text**
-  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  // 斜体 *text*
-  t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-  return t;
+  if (!INLINE_RE.test(text)) return escapeHtml(text);
+  let out = "", start = 0, i = 0;
+  const len = text.length, flush = (end: number) => { if (end > start) out += formatEm(text.slice(start, end)); };
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c === 96) {
+      const close = text.indexOf("`", i + 1);
+      if (close > i + 1) { flush(i); out += `<code>${escapeHtml(text.slice(i + 1, close))}</code>`; i = start = close + 1; continue; }
+    } else if (c === 91) {
+      const mid = text.indexOf("](", i + 1), close = mid > i + 1 ? text.indexOf(")", mid + 2) : -1;
+      if (close > mid + 2) {
+        const label = text.slice(i + 1, mid), url = text.slice(mid + 2, close);
+        if (!label.includes("[") && !label.includes("]") && !/[()\s]/.test(url)) {
+          flush(i); out += `<a href="${escapeHtml(/^https?:\/\//i.test(url) ? url : "#")}" target="_blank" rel="noreferrer">${formatEm(label)}</a>`; i = start = close + 1; continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  flush(len); return out;
 }
 
 export function renderMarkdown(md: string): string {
-  const lines = md.split("\n");
-  const out: string[] = [];
-  let i = 0;
-  let inCode = false;
-  let codeBuf: string[] = [];
-  let para: string[] = [];
-
-  function flushPara(): void {
-    if (para.length) {
-      out.push(`<p>${para.map(inline).join("<br/>")}</p>`);
-      para = [];
-    }
-  }
-
+  const lines = md.split("\n"), out: string[] = [];
+  let i = 0, inCode = false, codeBuf: string[] = [], para: string[] = [];
+  const flushPara = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br/>")}</p>`); para = []; } };
+  const flushCode = () => { out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`); codeBuf = []; inCode = false; };
   while (i < lines.length) {
     const line = lines[i];
-
-    // 代码块
-    const fence = line.match(/^```(\w*)/);
-    if (fence) {
-      flushPara();
-      if (inCode) {
-        out.push(`<pre><code>${codeBuf.join("\n")}</code></pre>`);
-        codeBuf = [];
-        inCode = false;
-      } else {
-        inCode = true;
-      }
-      i++;
-      continue;
+    if (line.startsWith("```") && /^```\w*/.test(line)) { flushPara(); if (inCode) flushCode(); else inCode = true; i += 1; continue; }
+    if (inCode) { codeBuf.push(line); i += 1; continue; }
+    let s = 0; while (s < line.length && line.charCodeAt(s) <= 32) s += 1;
+    if (s === line.length) { flushPara(); i += 1; continue; }
+    const ch = line.charCodeAt(s);
+    if (s === 0 && ch === 35) { const h = HEAD_RE.exec(line); if (h) { flushPara(); out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); i += 1; continue; } }
+    if ((ch === 45 || ch === 42 || ch === 95) && HR_RE.test(line)) { flushPara(); out.push("<hr/>"); i += 1; continue; }
+    if (ch === 62 && QUOTE_RE.test(line)) {
+      flushPara(); const b: string[] = [];
+      while (i < lines.length && QUOTE_RE.test(lines[i])) b.push(inline(lines[i++].replace(QUOTE_RE, "")));
+      out.push(`<blockquote>${b.join("<br/>")}</blockquote>`); continue;
     }
-    if (inCode) {
-      codeBuf.push(line);
-      i++;
-      continue;
+    const listTag = (ch === 45 || ch === 42 || ch === 43) && UL_RE.test(line) ? ["ul", UL_RE] as const : ch >= 48 && ch <= 57 && OL_RE.test(line) ? ["ol", OL_RE] as const : undefined;
+    if (listTag) {
+      flushPara(); out.push(`<${listTag[0]}>`);
+      while (i < lines.length && listTag[1].test(lines[i])) out.push(`<li>${inline(lines[i++].replace(listTag[1], ""))}</li>`);
+      out.push(`</${listTag[0]}>`); continue;
     }
-
-    // 标题
-    const h = line.match(/^(#{1,6})\s+(.*)/);
-    if (h) {
-      flushPara();
-      const level = h[1].length;
-      out.push(`<h${level}>${inline(h[2])}</h${level}>`);
-      i++;
-      continue;
-    }
-
-    // 分隔线
-    if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
-      flushPara();
-      out.push("<hr/>");
-      i++;
-      continue;
-    }
-
-    // 引用块
-    if (/^\s*>\s?/.test(line)) {
-      flushPara();
-      const block: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-        block.push(lines[i].replace(/^\s*>\s?/, ""));
-        i++;
-      }
-      out.push(`<blockquote>${block.map(inline).join("<br/>")}</blockquote>`);
-      continue;
-    }
-
-    // 无序列表
-    if (/^\s*[-*+]\s+/.test(line)) {
-      flushPara();
-      out.push("<ul>");
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        out.push(`<li>${inline(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
-        i++;
-      }
-      out.push("</ul>");
-      continue;
-    }
-
-    // 有序列表
-    if (/^\s*\d+[.)]\s+/.test(line)) {
-      flushPara();
-      out.push("<ol>");
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        out.push(`<li>${inline(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
-        i++;
-      }
-      out.push("</ol>");
-      continue;
-    }
-
-    // 空行 → 段落结束
-    if (!line.trim()) {
-      flushPara();
-      i++;
-      continue;
-    }
-
-    // 普通段落行
-    para.push(line);
-    i++;
+    para.push(line); i += 1;
   }
-  flushPara();
-  if (inCode) {
-    out.push(`<pre><code>${codeBuf.join("\n")}</code></pre>`);
-  }
+  flushPara(); if (inCode) flushCode();
   return out.join("\n");
 }

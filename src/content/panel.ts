@@ -1,3425 +1,2196 @@
 import { extractCurrentSource } from "./source";
-import {
-  createPanelRequestId,
-  elapsedMs,
-  fullChainSourceRoute,
-  FullChainTracer
-} from "./fullChainTrace";
+import { createPanelRequestId, elapsedMs, fullChainSourceRoute, FullChainTracer } from "./fullChainTrace";
 import { PanelGeometryController } from "./panelGeometry";
 import { ProviderModelMenuController } from "./providerModelMenu";
 import { SubtitleTransformController } from "./subtitleTransform";
 import { resolveTheme } from "./theme";
+import { LiquidGlassBridge } from "./liquidGlassBridge";
 import { setTrustedInnerHTML } from "./trustedHtml";
 import { escapeAttribute, escapeHtml } from "./htmlEscape";
 import { classifySourcePage } from "./sourcePlatform";
 import { attachButtonWithInstantFeedback } from "./buttonFeedback";
-import { animatePanelOpen, animatePanelClose, stopPanelAnimation } from "./springAnimations";
+import { animatePanelClose, animatePanelOpen, resolveDragBounds, stopPanelAnimation } from "./springAnimations";
 import {
-  clearPageCache,
-  clearPageCaches,
-  fetchSourceBinary,
-  generateSummary,
-  getCommandShortcuts,
-  getPageCache,
-  getPanelState,
-  getProviders,
-  getSettings,
-  openExtensionShortcuts,
-  probeDeepSeekWeb,
-  savePanelState,
-  saveProviders,
-  saveSettings
+  clearPageCache, clearPageCaches, fetchSourceBinary, generateSummary, getCommandShortcuts, getPageCache,
+  getPanelBootstrap, getPanelState, getProviders, getSettings, openExtensionShortcuts, probeDeepSeekWeb,
+  savePanelState, saveProviders, saveSettings
 } from "./runtimeClient";
-import {
-  buildMarkdownFilename,
-  formatSummaryMarkdown,
-  stripOverviewLabel
-} from "./panelSummary";
+import { buildMarkdownFilename, formatSummaryMarkdown, stripOverviewLabel } from "./panelSummary";
 import { SummaryStreamAssembler } from "./summaryStreamAssembler";
-import {
-  buildSrtFilename,
-  formatSubtitlePlainText,
-  formatSubtitleSrt,
-  formatTimestamp,
-  isSubtitleTranslationTarget,
-  isTranscriptSource
-} from "./panelSubtitle";
+import { buildSrtFilename, formatSubtitlePlainText, formatSubtitleSrt, formatTimestamp, isSubtitleTranslationTarget, isTranscriptSource } from "./panelSubtitle";
 import { renderMarkdown } from "./markdownRenderer";
-import {
-  addCustomProviderDraft,
-  createDeepSeekWebProviderConfig,
-  isProviderId,
-  panelVisibleModels,
-  providerLabel,
-  providerModelListHeight,
-  sanitizePanelProviders,
-  settingsWithValidDefaultProvider,
-  ProviderDraftEdit
-} from "./providerSettingsEditor";
+import { addCustomProviderDraft, createDeepSeekWebProviderConfig, isProviderId, panelVisibleModels, providerLabel, providerModelListHeight, sanitizePanelProviders, ProviderDraftEdit } from "./providerSettingsEditor";
 import { panelCss, SETTINGS_EXIT_MS, SOURCE_TEXT_VIEW_ENTER_MS, SOURCE_TEXT_VIEW_EXIT_MS, STREAM_NODE_ENTER_MS } from "./panelCss";
 import { clamp, clearMotionAttribute, cssEscape, prefersReducedMotion, writeClipboard } from "./panelDom";
 import { resolveCoverDataUrl } from "./coverFallback";
 import { triggerFileDownload } from "./fileDownload";
 import { resolveSourceTextExport } from "./sourceTextExport";
 import { readPageMeta } from "./sourcePayload";
-import { renderActionIcon, renderLucideIcon, renderStreamingSparkle, renderSummaryStarIcon } from "./panelIcons";
-import { mountToaster, showToast } from "./toastHost";
+import { bindKubaiHoverMotion } from "./kubaiMotion";
+import { KUBAI_ICONS, type KubaiIconName, renderActionIcon, renderDockStatusRing, renderEmptyCoverArt, renderKubaiIcon, renderStreamingSparkle, renderSummaryStarIcon } from "./panelIcons";
+import { mountToaster, setToastBottomOffset, showToast } from "./toastHost";
 import { applyNoTranslate } from "./noTranslate";
-import { renderActiveIndicator, renderPanelSwitch, renderSettingsSelect } from "./panelFormControls";
+import { renderActiveIndicator, renderPanelSwitch, renderSegmentedControl, renderSettingsSelect, syncSegmentedControlIndicator } from "./panelFormControls";
+import { createCascadeMenuController, type CascadeMenuController } from "./cascadeSafeZone";
+import { createLoadingGate, type LoadingGate } from "./loadingGate";
+import { formatModelDisplayLabels } from "./modelLabelEllipsis";
+import { attachOverlayDismissOnExternalScroll } from "./overlayPosition";
+import { bindIconTooltipGroup, detachAllFloatingMenuListeners, detachFloatingMenuListeners, handleDetailsMenuKeydown, positionFloatingDetailsMenu, syncOverflowAttributes, syncScrollFadeAttributes, trapFocusInContainer } from "./panelInteractions";
 import { scrollPageTextIntoView } from "./sourceJump";
 import { TimelineMatcher } from "./timelineMatcher";
 import { buildPanelProviderDiagnostics, formatUserVisibleDiagnosticPackage } from "./panelDiagnostics";
 import { defaultThinkingLevelForModel, thinkingOptionsForModel, type ThinkingOption } from "./modelThinkingOptions";
 import { sourceDiagnosticsNeedAttention } from "../shared/sourceStatus";
+import { SUMMARY_SHORTCUT_COMMAND } from "../shared/browserCommands";
 import { formatCharacterCount } from "../shared/numberFormat";
 import { hasMeaningfulSummary, mergeSummaryWithMeaningfulFallback } from "../shared/summaryQuality";
+import { normalizeCacheUrl } from "../shared/storage";
+import type { SummaryStreamChunkProgress } from "../shared/summaryStreamEvents";
 import { DEEPSEEK_WEB_MODELS, DEEPSEEK_WEB_PROVIDER_ID, DEEPSEEK_WEB_PROVIDER_LABEL } from "../shared/deepseekWeb";
-import type {
-  OutputCompressionMode,
-  PageCache,
-  SourcePayload,
-  ModelInfo,
-  ModelThinkingLevel,
-  ProviderId,
-  ProviderSettings,
-  Settings,
-  SummaryCachePolicy,
-  SubtitleTranslationTarget,
-  SummaryResult,
-  SummaryPoint,
-  SummarySection,
-  ThemeMode
-} from "../shared/types";
+import type { ModelInfo, ModelThinkingLevel, PageCache, PanelState, ProviderId, ProviderSettings, Settings, SourcePayload, SummaryCachePolicy, SummaryPoint, SummaryResult, SummarySection, ThemeMode } from "../shared/types";
 
 export { buildMarkdownFilename, formatSummaryMarkdown } from "./panelSummary";
 
 type PanelStatus = "idle" | "extracting" | "generating" | "ready" | "error";
 type PanelView = "content" | "settings";
 type ContentView = "summary" | "subtitle";
-const SUMMARY_SKELETON_MIN_MS = 500;
-const LIQUID_MENU_CLOSE_MS = 160;
-// Approximate height freed when scroll chrome (tabs 58px + source-status ~27px) collapses.
-// If content overflows by less than this, hiding chrome would eliminate overflow entirely,
-// causing the browser to clamp scrollTop to 0 — which reverses the hide — producing a
-// flicker feedback loop on every wheel notch.
-const CHROME_COLLAPSE_HEIGHT = 90;
+type DataFeedbackKind = "current-cache" | "all-cache";
+type ProbeState = "loading" | "success" | "failure";
+interface PanelOpenOptions { animate?: boolean; }
+interface GenerateSummaryForSourceOptions { cachePolicy?: SummaryCachePolicy; preserveExistingSummary?: boolean; }
 
-type SettingsFeedbackKind = "save" | "current-cache" | "all-cache";
-type DataFeedbackKind = Exclude<SettingsFeedbackKind, "save">;
-type SummaryWorkKind = "refresh-source";
+const MENU_CLOSE_MS = 120, DOCK_HIDE_THRESHOLD = 24, DOCK_SCROLL_IDLE_MS = 450, CHROME_COLLAPSE_HEIGHT = 90, MD_CACHE_LIMIT = 32;
+const DOCK_EASE_SMOOTH = "cubic-bezier(0.22, 1, 0.36, 1)", DOCK_EASE_EXPAND = "cubic-bezier(0.22, 1.24, 0.36, 1)";
+const DOCK_EXPAND_MS = 340, DOCK_RESIZE_MS = 260, DOCK_COLLAPSE_MS = 240, DOCK_SCROLL_HIDE_MS = 200, DOCK_SCROLL_SHOW_MS = 290;
+const DOCK_ACTION_STEP_MS = 28, DOCK_ACTION_CAP_MS = 72, DOCK_EXIT_CAP_MS = 45;
+const CLEAR_ALL_POPCONFIRM_HTML = `<div class="panel-popconfirm open" role="alertdialog" aria-modal="false" aria-labelledby="ym-clear-all-title" aria-describedby="ym-clear-all-desc"><p class="panel-popconfirm-title" id="ym-clear-all-title">清除全部摘要？</p><p class="panel-popconfirm-desc" id="ym-clear-all-desc">这一页之外的摘要和正文都会被删除，无法恢复。</p><div class="panel-popconfirm-actions"><button class="panel-popconfirm-cancel" data-action="cancel-clear-summary-cache" type="button">取消</button><button class="panel-popconfirm-confirm" data-action="confirm-clear-summary-cache" type="button">清除</button></div></div>`;
 
+const mdRenderCache = new Map<string, string>();
+let sharedTemplate: HTMLTemplateElement | undefined;
+let cachedNavIconNode: Element | undefined;
 
-interface PanelOpenOptions {
-  animate?: boolean;
+function cloneNavIcon(): Node {
+  if (!cachedNavIconNode || cachedNavIconNode.ownerDocument !== document) {
+    const t = sharedTemplate && sharedTemplate.ownerDocument === document ? sharedTemplate : (sharedTemplate = document.createElement("template"));
+    setTrustedInnerHTML(t, renderKubaiIcon("navigation"));
+    cachedNavIconNode = t.content.firstElementChild as Element;
+  }
+  return cachedNavIconNode.cloneNode(true);
 }
 
-interface GenerateSummaryForSourceOptions {
-  cachePolicy?: SummaryCachePolicy;
+function renderMarkdownCached(raw: string): string {
+  const hit = mdRenderCache.get(raw);
+  if (hit !== undefined) { mdRenderCache.delete(raw); mdRenderCache.set(raw, hit); return hit; }
+  const html = renderMarkdown(raw);
+  if (mdRenderCache.size >= MD_CACHE_LIMIT) { const k = mdRenderCache.keys().next().value; if (k !== undefined) mdRenderCache.delete(k); }
+  mdRenderCache.set(raw, html);
+  return html;
 }
-
 
 export class YouMindSummaryPanel {
   readonly element: HTMLElement;
+  private liquidGlass?: LiquidGlassBridge;
   private readonly root: ShadowRoot;
-  private mounted = false;
   private settings?: Settings;
   private providers?: ProviderSettings;
   private cache?: PageCache;
-  private timelineMatcher?: TimelineMatcher;
-  private timelineMatcherSource?: PageCache["source"];
   private status: PanelStatus = "idle";
   private error = "";
-  private collapsed = false;
-  private readonly summaryStream = new SummaryStreamAssembler();
   private summaryRequestId?: string;
   private isStreaming = false;
-  private summaryGenerationPromise?: Promise<void>;
-  private readonly summaryWorkByKind = new Map<SummaryWorkKind, Promise<void>>();
-  private summarySkeletonExpired = false;
-  private summarySkeletonTimer: number | undefined;
   private panelView: PanelView = "content";
   private activeView: ContentView = "summary";
   private lastSummaryScrollTop = 0;
   private lastSubtitleScrollTop = 0;
-  private summaryChromeHidden = false;
+  private lastSourceTextScrollTop = 0;
   private trackedVideo?: HTMLVideoElement;
-  private activeSubtitleIndex = -1;
-  private lastSubtitleManualScrollAt = 0;
-  private autoScrollingSubtitle = false;
-  private autoScrollingSubtitleTimer: number | undefined;
-  private documentResizeEventsBound = false;
-  private rootDelegatedEventsBound = false;
-  private dockHideTimer: number | undefined;
-  private panelCloseTimer: number | undefined;
-  private topActionFeedback?: "refresh";
-  private topActionFeedbackTimer: number | undefined;
-  private settingsSaveFeedback = false;
-  /** 清除全部摘要与正文时记录待确认动作，不弹窗、不拦路。 */
-  private pendingConfirmAction?: "clear-summary-cache";
-  private pendingConfirmTimer: number | undefined;
-  private settingsDataFeedback?: DataFeedbackKind;
-  private settingsFeedbackTimer: number | undefined;
-  private settingsEntering = false;
-  private contentViewEntering = false;
-  private sourceTextViewEntering = false;
-  private settingsExiting = false;
-  private settingsExitTimer: number | undefined;
-  private visibleProviderKeys = new Set<string>();
-  private collapsedProviderGroups = new Set<string>();
-  private deepseekWebProbeInFlight = false;
   private commandShortcuts: Record<string, string> = {};
-  private shortcutRefreshEventsBound = false;
-  private sourceRefreshState?: "loading" | "success" | "failure";
-  private sourceRefreshTimer: number | undefined;
-  private diagnosticModalOpen = false;
-  /* 封面兜底结果按地址缓存：undefined 未尝试 / null 确认失败 / string 内联地址。
-     失败过的地址在重新渲染时直接走占位，不再出现一次破图。 */
-  private coverFallbackResults = new Map<string, string | null>();
-
-  private diagnosticModalText = "";
   private sourceTextViewOpen = false;
+  private readonly summaryStream = new SummaryStreamAssembler();
   private readonly fullChain = new FullChainTracer();
+  private readonly deepseekProbeGate: LoadingGate;
+  private kubaiMotion?: { stopAll(): void; destroy(): void };
   private readonly geometry: PanelGeometryController;
   private readonly providerModelMenu: ProviderModelMenuController;
   private readonly subtitleTransform: SubtitleTransformController;
+  private readonly caches = {
+    timers: new Map<string, number>(), work: new Map<string, Promise<void>>(),
+    visibleKeys: new Set<string>(), collapsedGroups: new Set<string>(), covers: new Map<string, string | null>(),
+    streamText: new WeakMap<HTMLElement, string>(), secRefs: new WeakMap<HTMLElement, SummarySection>(),
+    ptRefs: new WeakMap<HTMLElement, SummaryPoint>(), childUl: new WeakMap<HTMLElement, HTMLElement>(),
+    genPromise: undefined as Promise<void> | undefined, matcher: undefined as TimelineMatcher | undefined,
+    matcherSource: undefined as PageCache["source"] | undefined
+  };
+  private readonly st = {
+    mounted: false, toasterMounted: false, docResizeBound: false, rootEventsBound: false, shortcutBound: false,
+    summaryChromeHidden: false, savedContentChromeHidden: false, closeSessionId: 0, streamSessionId: 0, overlayEpoch: 0, sourceRefreshSessionId: 0,
+    dockDelta: 0, dockMorphAnim: undefined as Animation | undefined, dockScrollAnim: undefined as Animation | undefined, dockItemAnims: [] as Animation[], topAction: undefined as "refresh" | undefined,
+    settingsSaveFeedback: false, settingsDataFeedback: undefined as DataFeedbackKind | undefined,
+    settingsEntering: false, settingsExiting: false, contentViewEntering: false, sourceTextViewEntering: false,
+    tabNavDir: undefined as "forward" | "backward" | undefined, tabRect: undefined as { left: number; width: number } | undefined,
+    probeInFlight: false, probeFeedback: undefined as ProbeState | undefined, sourceRefresh: undefined as ProbeState | undefined,
+    summaryRefreshing: false, panelClosed: false, popconfirmOpen: false,
+    detachPopScroll: undefined as (() => void) | undefined, detachPopPointer: undefined as (() => void) | undefined
+  };
+  private readonly sub = { activeIndex: -1, activeEl: undefined as HTMLElement | undefined, items: undefined as HTMLElement[] | undefined, lastManualScrollAt: 0, autoScrolling: false };
+  private readonly diag = { open: false, epoch: 0, text: "", returnFocus: undefined as HTMLElement | undefined };
+  private readonly cascade = { ctrl: undefined as CascadeMenuController | undefined, providerId: undefined as ProviderId | undefined, closing: false };
 
   constructor(element?: HTMLElement) {
     this.element = element ?? document.createElement("ym-summary-panel");
     this.root = this.element.shadowRoot ?? this.element.attachShadow({ mode: "open" });
     applyNoTranslate(this.element);
-    this.geometry = new PanelGeometryController({
-      element: this.element,
-      root: this.root,
-      onPersist: () => void this.persistPanelState()
+    this.deepseekProbeGate = createLoadingGate({
+      delayMs: 300, minShowMs: 500,
+      onVisibleChange: (v) => {
+        if (v) this.st.probeFeedback = "loading";
+        else if (this.st.probeFeedback === "loading") this.st.probeFeedback = undefined;
+        else return;
+        this.syncProbeButton();
+      }
     });
+    this.geometry = new PanelGeometryController({
+      element: this.element, root: this.root,
+      onPersist: () => void savePanelState(location.hostname, { left: this.element.offsetLeft, top: this.element.offsetTop, collapsed: false }),
+      onResize: () => {
+        if (this.panelView === "settings") { const sp = this.q(".panel-settings"); if (sp) syncSegmentedControlIndicator(sp); this.providerModelMenu.reposition(); }
+        else this.syncTabsIndicator(false);
+        this.syncToastBottomOffset();
+      }
+    });
+    const hostAccess = { getProviders: () => this.providers, setProviders: (p: ProviderSettings) => { this.providers = p; }, readPanelProviders: (fb: ProviderSettings) => this.readPanelProviders(fb) };
     this.providerModelMenu = new ProviderModelMenuController({
-      root: this.root,
-      getProviders: () => this.providers,
-      setProviders: (providers) => { this.providers = providers; },
-      getSettings: () => this.settings,
-      setSettings: (settings) => { this.settings = settings; },
-      readPanelProviders: (fallback) => this.readPanelProviders(fallback),
-      renderSettingsInPlace: (scrollTop) => this.renderSettingsInPlace(scrollTop),
-      draftEdits: new ProviderDraftEdit({
-        getProviders: () => this.providers,
-        setProviders: (providers) => { this.providers = providers; },
-        readPanelProviders: (fallback) => this.readPanelProviders(fallback),
-        savePanelSettings: (options) => void this.savePanelSettings(options)
-      })
+      root: this.root, ...hostAccess, getSettings: () => this.settings, setSettings: (s) => { this.settings = s; },
+      renderSettingsInPlace: (top) => this.renderSettingsInPlace(top), isPanelOpen: () => this.isOverlayHostOpen(),
+      draftEdits: new ProviderDraftEdit({ ...hostAccess, savePanelSettings: (opts) => void this.savePanelSettings(opts) })
     });
     this.subtitleTransform = new SubtitleTransformController({
-      root: this.root,
-      getSource: () => this.cache?.source,
-      getSettings: () => this.settings,
-      renderContentPreservingScroll: (scrollTop) => this.renderContentPreservingScroll(scrollTop),
-      flashActionSuccess: (action) => this.flashActionSuccess(action),
-      flashActionFailure: (action) => this.flashActionFailure(action)
+      root: this.root, getSource: () => this.cache?.source, getSettings: () => this.settings,
+      renderContentPreservingScroll: (top) => this.renderContentPreservingScroll(top),
+      flashActionSuccess: (a) => this.flashActionFeedback(a, "success"), flashActionFailure: (a) => this.flashActionFeedback(a, "failure")
     });
+  }
+
+  private q<T extends HTMLElement = HTMLElement>(s: string): T | null { return this.root.querySelector<T>(s); }
+  private qa<T extends HTMLElement = HTMLElement>(s: string): NodeListOf<T> { return this.root.querySelectorAll<T>(s); }
+  private setTimer(key: string, ms: number, fn: () => void): void { this.clearTimer(key); this.caches.timers.set(key, window.setTimeout(() => { this.caches.timers.delete(key); fn(); }, ms)); }
+  private clearTimer(...keys: string[]): void { for (const k of keys) { const id = this.caches.timers.get(k); if (id !== undefined) { window.clearTimeout(id); this.caches.timers.delete(k); } } }
+  private exitAnimated(el: HTMLElement | null | undefined, cls: string, ms: number, key: string, done: () => void, immediate = false): void {
+    if (immediate || !el || prefersReducedMotion()) { done(); return; }
+    el.classList.remove("entering", "open"); el.classList.add(cls); this.setTimer(key, ms, done);
+  }
+  private canRenderSummaryPreview(): boolean { return this.panelView === "content" && this.activeView === "summary" && !this.sourceTextViewOpen; }
+  private isSourceTextVisible(): boolean { return this.panelView === "content" && this.sourceTextViewOpen && Boolean(this.cache?.source); }
+  private isOverlayHostOpen(): boolean {
+    if (this.element.getAttribute("data-closing") === "true") return false;
+    return this.element.isConnected ? this.element.getAttribute("data-open") === "true" : this.element.getAttribute("data-open") !== "false";
+  }
+  private clearSummaryRefreshing(): void {
+    this.st.summaryRefreshing = false;
+    this.syncSummaryRefreshingUi();
+  }
+
+  private startSummaryRefreshing(): void {
+    this.st.summaryRefreshing = true;
+    this.syncSummaryRefreshingUi();
+  }
+
+  private getSummaryRefreshStatusText(): string {
+    return this.summaryStream.previewChunkProgress ? formatChunkProgressText(this.summaryStream.previewChunkProgress) : "重新生成中…";
+  }
+
+  private getSourceRefreshStatusText(): string {
+    return "重新读取中…";
+  }
+
+  private getActiveDockStatusText(): string | undefined {
+    if (this.panelView !== "content" || this.st.panelClosed) return undefined;
+    if (this.isSourceTextVisible()) return this.st.sourceRefresh === "loading" ? this.getSourceRefreshStatusText() : undefined;
+    if (!this.st.summaryRefreshing || !this.canRenderSummaryPreview() || !this.cache?.summary || this.status === "error") return undefined;
+    const summaryEl = this.q(".summary");
+    if (summaryEl?.classList.contains("summary-stream-overview")) return undefined;
+    return this.getSummaryRefreshStatusText();
+  }
+
+  private isDockStatusExpanded(): boolean {
+    return Boolean(this.getActiveDockStatusText());
+  }
+
+  private cancelDockItemAnimations(): void {
+    for (const a of this.st.dockItemAnims) { try { a.cancel(); } catch { /* idle */ } }
+    this.st.dockItemAnims = [];
+  }
+
+  private trackDockItemAnim(anim: Animation): void {
+    this.st.dockItemAnims.push(anim);
+    const clear = () => { const i = this.st.dockItemAnims.indexOf(anim); if (i >= 0) this.st.dockItemAnims.splice(i, 1); };
+    anim.onfinish = clear; anim.oncancel = clear;
+  }
+
+  private cancelDockMorphAnimations(): void {
+    try { this.st.dockMorphAnim?.cancel(); } catch { /* idle */ }
+    this.st.dockMorphAnim = undefined;
+    this.cancelDockItemAnimations();
+  }
+
+  private cancelDockScrollAnimation(dock?: HTMLElement | null): void {
+    try { this.st.dockScrollAnim?.cancel(); } catch { /* idle */ }
+    this.st.dockScrollAnim = undefined;
+    this.cancelDockItemAnimations();
+    (dock ?? this.q<HTMLElement>(".floating-action-dock"))?.style.removeProperty("overflow");
+  }
+
+  private setDockScrollHidden(hidden: boolean): void {
+    const panel = this.q(".panel"), dock = this.q<HTMLElement>(".floating-action-dock");
+    if (!panel || !dock) return;
+    const wasHidden = panel.classList.contains("dock-hidden");
+    const reduced = prefersReducedMotion();
+    const canAnim = !reduced && typeof dock.animate === "function";
+    const buttons = Array.from(dock.querySelectorAll<HTMLElement>(".dock-actions-wing .dock-action"));
+
+    if (hidden) {
+      if (wasHidden) return;
+      const fromW = dock.getBoundingClientRect().width;
+      const currentOp = Number.parseFloat(getComputedStyle(dock).opacity) || 1;
+      const btnOps = buttons.map((b) => Number.parseFloat(getComputedStyle(b).opacity) || 1);
+      this.cancelDockMorphAnimations();
+      this.cancelDockScrollAnimation(dock);
+      panel.classList.add("dock-hidden");
+      this.syncToastBottomOffset();
+      if (canAnim && fromW > 40) {
+        dock.style.overflow = "hidden";
+        const anim = dock.animate(
+          [
+            { width: `${fromW}px`, transform: "translate3d(0, 0, 0)", opacity: currentOp, visibility: "visible" },
+            { width: "36px", transform: "translate3d(10px, 0, 0)", opacity: 0, visibility: "visible" }
+          ],
+          { duration: DOCK_SCROLL_HIDE_MS, easing: "cubic-bezier(0.4, 0, 1, 1)" }
+        );
+        this.st.dockScrollAnim = anim;
+        const n = buttons.length, exitStep = n > 1 ? DOCK_EXIT_CAP_MS / (n - 1) : 0;
+        buttons.forEach((btn, i) => {
+          if (typeof btn.animate !== "function") return;
+          const delay = Math.round(i * exitStep);
+          const dur = Math.max(80, Math.round(DOCK_SCROLL_HIDE_MS * 0.55) - Math.round(delay * 0.35));
+          const ba = btn.animate(
+            [
+              { opacity: btnOps[i], transform: "translate3d(0, 0, 0) scale(1)" },
+              { opacity: 0, transform: "translate3d(6px, 0, 0) scale(0.92)" }
+            ],
+            { duration: dur, delay, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" }
+          );
+          this.st.dockItemAnims.push(ba);
+        });
+        const cleanup = () => {
+          if (this.st.dockScrollAnim === anim) {
+            this.st.dockScrollAnim = undefined;
+            this.cancelDockItemAnimations();
+            dock.style.removeProperty("overflow");
+          }
+        };
+        anim.onfinish = cleanup; anim.oncancel = cleanup;
+      }
+      return;
+    }
+
+    if (!wasHidden) return;
+    const currentW = dock.getBoundingClientRect().width;
+    const currentOp = Number.parseFloat(getComputedStyle(dock).opacity) || 0;
+    this.cancelDockScrollAnimation(dock);
+    panel.classList.remove("dock-hidden");
+    this.syncToastBottomOffset();
+    const targetW = dock.getBoundingClientRect().width;
+    if (canAnim && targetW > 40) {
+      const startW = currentOp < 0.05 || currentW <= 1 ? 36 : Math.min(currentW, targetW);
+      dock.style.overflow = "hidden";
+      const anim = dock.animate(
+        [
+          { width: `${startW}px`, transform: "translate3d(10px, 0, 0)", opacity: Math.max(0, currentOp) },
+          { width: `${targetW}px`, transform: "translate3d(0, 0, 0)", opacity: 1 }
+        ],
+        { duration: DOCK_SCROLL_SHOW_MS, easing: DOCK_EASE_SMOOTH }
+      );
+      this.st.dockScrollAnim = anim;
+      const cleanup = () => { if (this.st.dockScrollAnim === anim) { this.st.dockScrollAnim = undefined; dock.style.removeProperty("overflow"); } };
+      anim.onfinish = cleanup; anim.oncancel = cleanup;
+
+      const n = buttons.length, effStep = n > 1 ? Math.min(DOCK_ACTION_STEP_MS, DOCK_ACTION_CAP_MS / (n - 1)) : 0;
+      buttons.forEach((btn, i) => {
+        if (typeof btn.animate !== "function") return;
+        const delay = Math.round((n - 1 - i) * effStep) + 24;
+        this.trackDockItemAnim(btn.animate(
+          [
+            { opacity: 0, transform: "translate3d(8px, 0, 0) scale(0.92)" },
+            { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" }
+          ],
+          { duration: 200, delay, easing: DOCK_EASE_SMOOTH, fill: "backwards" }
+        ));
+      });
+    }
+  }
+
+  private syncFloatingDockStatus(statusText: string | null = this.getActiveDockStatusText() ?? null): void {
+    const dock = this.q<HTMLElement>(".floating-action-dock");
+    if (!dock) return;
+    const panel = this.q(".panel"), expanded = Boolean(statusText), wasExpanded = dock.classList.contains("is-expanded-status");
+    const wasHidden = Boolean(panel?.classList.contains("dock-hidden"));
+    const fromW = wasHidden ? 0 : dock.getBoundingClientRect().width;
+    this.cancelDockMorphAnimations();
+
+    if (expanded && statusText) {
+      if (wasHidden) {
+        this.clearTimer("dockHide"); this.st.dockDelta = 0; this.cancelDockScrollAnimation(dock);
+        panel?.classList.remove("dock-hidden"); this.syncToastBottomOffset();
+      }
+      const existingWing = dock.querySelector<HTMLElement>(".dock-status-wing");
+      const prevText = existingWing?.querySelector<HTMLElement>(".dock-status-text")?.textContent;
+      dock.classList.add("is-expanded-status");
+      dock.setAttribute("aria-label", "浮窗状态与操作");
+      if (existingWing) {
+        const textEl = existingWing.querySelector<HTMLElement>(".dock-status-text");
+        if (textEl && textEl.textContent !== statusText) textEl.textContent = statusText;
+      } else {
+        const anchor = dock.querySelector(".dock-actions-wing") ?? dock.firstChild;
+        const track = this.createElementFromHtml(`<span class="dock-status-track"><span class="dock-status-wing" role="status" aria-live="polite">${renderDockStatusRing()}<span class="dock-status-text">${escapeHtml(statusText)}</span></span><span class="dock-status-divider" aria-hidden="true"></span></span>`);
+        dock.insertBefore(track, anchor);
+      }
+      if (!wasExpanded) {
+        this.clearTimer("dockHide"); this.st.dockDelta = 0; panel?.classList.remove("dock-hidden"); this.syncToastBottomOffset();
+      }
+      const toW = dock.getBoundingClientRect().width;
+      const reduced = prefersReducedMotion();
+      if (typeof dock.animate === "function") {
+        if (reduced) {
+          if (!wasExpanded) {
+            const wing = dock.querySelector<HTMLElement>(".dock-status-wing");
+            if (wing && typeof wing.animate === "function") this.trackDockItemAnim(wing.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150, easing: "linear" }));
+          }
+        } else if (toW > 0 && fromW > 0 && Math.abs(toW - fromW) >= 1 && (!wasExpanded || prevText !== statusText)) {
+          const anim = dock.animate([{ width: `${fromW}px` }, { width: `${toW}px` }], {
+            duration: wasExpanded ? DOCK_RESIZE_MS : DOCK_EXPAND_MS,
+            easing: wasExpanded ? DOCK_EASE_SMOOTH : DOCK_EASE_EXPAND
+          });
+          this.st.dockMorphAnim = anim;
+          const clearM = () => { if (this.st.dockMorphAnim === anim) this.st.dockMorphAnim = undefined; };
+          anim.onfinish = clearM; anim.oncancel = clearM;
+          if (!wasExpanded) {
+            const parts: Array<[HTMLElement | null, number, number, number]> = [
+              [dock.querySelector<HTMLElement>(".dock-status-divider"), 20, 4, 160],
+              [dock.querySelector<HTMLElement>(".dock-status-text"), 55, 8, 210],
+              [dock.querySelector<HTMLElement>(".dock-status-ring"), 85, 8, 210]
+            ];
+            for (const [el, delay, x, dur] of parts) {
+              if (!el || typeof el.animate !== "function") continue;
+              this.trackDockItemAnim(el.animate(
+                [{ opacity: 0, transform: `translate3d(${x}px, 0, 0)` }, { opacity: 1, transform: "translate3d(0, 0, 0)" }],
+                { duration: dur, delay, easing: DOCK_EASE_SMOOTH, fill: "backwards" }
+              ));
+            }
+          }
+        }
+      }
+    } else {
+      dock.classList.remove("is-expanded-status");
+      dock.setAttribute("aria-label", "浮窗操作");
+      dock.querySelector(".dock-status-track")?.remove();
+      dock.querySelector(".dock-status-wing")?.remove();
+      dock.querySelector(".dock-status-divider")?.remove();
+      const toW = dock.getBoundingClientRect().width;
+      if (wasExpanded && !wasHidden && !prefersReducedMotion() && typeof dock.animate === "function" && fromW > 0 && toW > 0 && fromW - toW >= 1) {
+        const anim = dock.animate([{ width: `${fromW}px` }, { width: `${toW}px` }], { duration: DOCK_COLLAPSE_MS, easing: DOCK_EASE_SMOOTH });
+        this.st.dockMorphAnim = anim;
+        const clearM = () => { if (this.st.dockMorphAnim === anim) this.st.dockMorphAnim = undefined; };
+        anim.onfinish = clearM; anim.oncancel = clearM;
+      }
+    }
+  }
+
+  private syncSummaryRefreshingUi(): void {
+    const busy = this.st.summaryRefreshing && !this.st.panelClosed;
+    const refreshBtn = this.q<HTMLButtonElement>("[data-action='refresh']");
+    if (refreshBtn) {
+      refreshBtn.classList.toggle("is-busy", busy);
+      if (busy) refreshBtn.setAttribute("aria-busy", "true");
+      else refreshBtn.removeAttribute("aria-busy");
+    }
+    const summaryEl = this.q(".summary");
+    const showOnSummary = Boolean(busy && this.canRenderSummaryPreview() && this.cache?.summary && this.status !== "error" && summaryEl && !summaryEl.classList.contains("summary-stream-overview"));
+    if (summaryEl) summaryEl.classList.toggle("is-refreshing", showOnSummary);
+    if (showOnSummary) this.ensureSummaryActionRailInPlace();
+    this.syncFloatingDockStatus(showOnSummary ? this.getSummaryRefreshStatusText() : (this.getActiveDockStatusText() ?? null));
   }
 
   appendStreamChunk(chunk: string, requestId?: string): void {
     if (!this.isStreaming) return;
-    if (requestId && requestId !== this.summaryRequestId) return;
+    // INV-SM-08: Reject empty/missing/mismatched requestId whenever an active summaryRequestId is tagged.
+    if (this.summaryRequestId ? (!requestId || requestId !== this.summaryRequestId) : Boolean(requestId)) return;
 
     const update = this.summaryStream.append(chunk);
-    if (update.kind !== "none") {
-      console.log("[DeepSeek Stream] chunk:", chunk.slice(0, 100), "update:", update.kind);
-    }
-    switch (update.kind) {
-      case "final":
-        this.clearSummarySkeletonTimer();
-        if (!this.shouldRenderSummaryStreamPreview()) return;
-        if (this.reconcileVisibleSummaryInPlace(update.summary)) return;
-        if (this.replaceVisibleSummaryInPlace(update.summary)) return;
-        this.renderContentPreservingScroll();
-        return;
-      case "draft":
-        this.clearSummarySkeletonTimer();
-        if (!this.shouldRenderSummaryStreamPreview()) return;
-        if (this.updateStreamingDraftInPlace(update.draft)) return;
-        this.renderContentPreservingScroll();
-        return;
-      case "event-overview":
-        if (update.overview) {
-          this.clearSummarySkeletonTimer();
-          if (!this.shouldRenderSummaryStreamPreview()) return;
-          if (this.updateStreamingOverviewInPlace(update.overview)) return;
+    if (update.kind === "none") return;
+    if (this.st.summaryRefreshing && update.kind !== "chunk-progress" && (update.kind !== "event-overview" || Boolean(update.overview))) this.clearSummaryRefreshing();
+    if (!this.isOpen()) return;
+    if (update.kind === "chunk-progress" && this.st.summaryRefreshing) { this.syncSummaryRefreshingUi(); return; }
+    if (!this.canRenderSummaryPreview()) return;
+
+    let handled = false;
+    if (update.kind === "final" || update.kind === "json-summary") {
+      handled = (this.updateVisibleSummaryContent(update.summary) && (this.q(".summary-tree-loading")?.remove(), true)) || this.replaceVisibleSummaryInPlace(update.summary, false);
+    } else if (update.kind === "draft") {
+      handled = this.updateVisibleSummaryContent(update.draft) || this.replaceVisibleSummaryInPlace(update.draft, true);
+    } else if (update.kind === "chunk-progress") {
+      const el = this.q(".summary-stream-overview.summary-stream-pending .overview-text");
+      if (el) {
+        const text = formatChunkProgressText(update.progress);
+        if (el.textContent !== text) el.textContent = text;
+        const summaryEl = el.closest(".summary");
+        if (summaryEl && !summaryEl.querySelector(".summary-tree-loading")) {
+          const loading = document.createElement("div"); loading.className = "summary-tree-loading";
+          setTrustedInnerHTML(loading, renderStreamingSparkle()); summaryEl.appendChild(loading);
         }
-        this.renderContentPreservingScroll();
-        return;
-      case "json-summary":
-        this.clearSummarySkeletonTimer();
-        if (!this.shouldRenderSummaryStreamPreview()) return;
-        // Same in-place path as final/draft: avoid full shadow-root + CSS rewrite per chunk.
-        if (this.reconcileVisibleSummaryInPlace(update.summary)) return;
-        if (this.replaceVisibleSummaryInPlace(update.summary)) return;
-        this.renderContentPreservingScroll();
-        return;
-      case "partial-overview":
-        this.clearSummarySkeletonTimer();
-        if (!this.shouldRenderSummaryStreamPreview()) return;
-        if (this.updateStreamingOverviewInPlace(update.overview)) return;
-        this.renderContentPreservingScroll();
-        return;
-      case "none":
-        return;
+        handled = true;
+      }
+    } else if (update.kind === "partial-overview" || update.overview) {
+      handled = this.updateStreamingOverviewInPlace(update.overview);
     }
-  }
-
-  private shouldRenderSummaryStreamPreview(): boolean {
-    return this.panelView === "content" && this.activeView === "summary";
-  }
-
-  private startSummarySkeletonTimer(): void {
-    this.clearSummarySkeletonTimer();
-    this.summarySkeletonExpired = false;
-    this.summarySkeletonTimer = window.setTimeout(() => {
-      this.summarySkeletonTimer = undefined;
-      if (!this.isStreaming || this.status !== "generating" || this.summaryStream.hasPreview()) return;
-      this.summarySkeletonExpired = true;
-      if (this.panelView === "content" && this.activeView === "summary") this.render();
-    }, SUMMARY_SKELETON_MIN_MS);
-  }
-
-  private clearSummarySkeletonTimer(): void {
-    if (this.summarySkeletonTimer !== undefined) {
-      window.clearTimeout(this.summarySkeletonTimer);
-      this.summarySkeletonTimer = undefined;
-    }
+    if (!handled) this.renderContentPreservingScroll();
   }
 
   private resetSummaryStreamState(): void {
-    this.clearSummarySkeletonTimer();
     this.isStreaming = false;
-    this.summarySkeletonExpired = false;
-    this.summaryStream.reset();
-    this.summaryRequestId = undefined;
+    this.clearSummaryRefreshing(); this.summaryStream.reset(); this.summaryRequestId = undefined;
   }
 
   private updateStreamingOverviewInPlace(overview: string): boolean {
-    if (this.panelView !== "content" || this.activeView !== "summary") return false;
-    // Match both pending and non-pending stream overview to avoid remount on initial chunks
-    const overviewText = this.root.querySelector<HTMLElement>(".summary-stream-overview .overview-text");
+    const overviewText = this.q(".summary-stream-overview .overview-text");
     if (!overviewText) return false;
     overviewText.textContent = stripOverviewLabel(overview);
-    // Upgrade pending skeleton to streaming overview structure on first real content
-    const summaryElement = overviewText.closest(".summary");
-    if (summaryElement?.classList.contains("summary-stream-pending")) {
-      summaryElement.classList.remove("summary-stream-pending");
-      summaryElement.removeAttribute("role");
-      summaryElement.removeAttribute("aria-label");
-      // Insert .summary-tree-loading if not present (pending → overview transition)
-      if (!summaryElement.querySelector(".summary-tree-loading")) {
-        const treeLoading = document.createElement("div");
-        treeLoading.className = "summary-tree-loading";
-        treeLoading.innerHTML = renderStreamingSparkle();
-        summaryElement.appendChild(treeLoading);
+    const summaryEl = overviewText.closest(".summary");
+    if (summaryEl?.classList.contains("summary-stream-pending")) {
+      summaryEl.classList.remove("summary-stream-pending"); summaryEl.removeAttribute("role"); summaryEl.removeAttribute("aria-label");
+      if (!summaryEl.querySelector(".summary-tree-loading")) {
+        const loading = document.createElement("div"); loading.className = "summary-tree-loading";
+        // INV-EX-05: Route HTML injection through setTrustedInnerHTML (no raw .innerHTML).
+        setTrustedInnerHTML(loading, renderStreamingSparkle()); summaryEl.appendChild(loading);
       }
     }
     return true;
-  }
-
-  private updateStreamingDraftInPlace(summary: SummaryResult): boolean {
-    if (!this.isStreaming || this.panelView !== "content" || this.activeView !== "summary") return false;
-
-    return this.updateVisibleSummaryContent(summary);
-  }
-
-  private reconcileVisibleSummaryInPlace(summary: SummaryResult): boolean {
-    if (this.panelView !== "content" || this.activeView !== "summary") return false;
-    const updated = this.updateVisibleSummaryContent(summary);
-    if (!updated) return false;
-    this.removeStreamingSummaryChrome();
-    return true;
-  }
-
-  private completeSummaryGenerationInPlace(cache: PageCache): boolean {
-    if (!cache.summary || this.panelView !== "content" || this.activeView !== "summary") return false;
-    const updated = this.reconcileVisibleSummaryInPlace(cache.summary) || this.replaceVisibleSummaryInPlace(cache.summary);
-    if (!updated) return false;
-    this.ensureSummaryActionRailInPlace();
-    return true;
-  }
-
-  private mergeCacheWithStreamFallback(cache: PageCache): PageCache {
-    if (!cache.summary) return cache;
-    const summary = this.summaryStream.mergeFinal(cache.summary);
-    if (!hasMeaningfulSummary(summary)) {
-      throw new Error("模型返回的摘要 JSON 无法解析：模型仅返回占位摘要");
-    }
-    return { ...cache, summary };
-  }
-
-  // 模型可能先把后续 section 标题甩出来再回头填内容。流式期间只渲染已经带 point 的
-  // section：空标题不出现，空出来的树区由三星加载占位承接。
-  private streamableSections(sections: SummarySection[]): SummarySection[] {
-    return sections.filter((section) => section.points.length > 0);
   }
 
   private updateVisibleSummaryContent(summary: SummaryResult): boolean {
-    const summaryElement = this.root.querySelector<HTMLElement>(".summary");
-    if (
-      !summaryElement ||
-      summaryElement.classList.contains("summary-stream-overview") ||
-      summaryElement.classList.contains("overview-loading-wrap")
-    ) return false;
-
-    const overviewText = summaryElement.querySelector<HTMLElement>(".overview-text");
-    const tree = summaryElement.querySelector<HTMLElement>(".tree");
+    const summaryEl = this.q(".summary");
+    if (!summaryEl || summaryEl.classList.contains("summary-stream-overview")) return false;
+    const overviewText = summaryEl.querySelector<HTMLElement>(".overview-text"), tree = summaryEl.querySelector<HTMLElement>(".tree");
     if (!overviewText || !tree) return false;
-
-    overviewText.textContent = this.streamingOverviewDisplay(summary.overview);
-    this.syncStreamingSections(tree, this.streamableSections(summary.sections));
+    const nextOverview = stripOverviewLabel(summary.overview).trim() || "正在生成…";
+    if (overviewText.textContent !== nextOverview) overviewText.textContent = nextOverview;
+    this.syncStreamingSections(tree, summary.sections.filter((s) => s.points.length > 0));
     return true;
   }
 
-  private replaceVisibleSummaryInPlace(summary: SummaryResult): boolean {
-    if (this.panelView !== "content" || this.activeView !== "summary") return false;
-    const summaryElement = this.root.querySelector<HTMLElement>(".summary");
-    if (!summaryElement) return false;
-
-    const scrollTop = summaryElement.scrollTop;
-    summaryElement.className = "summary";
-    summaryElement.removeAttribute("role");
-    summaryElement.removeAttribute("aria-label");
-    const sections = this.streamableSections(summary.sections);
-    // 还没有任何带内容的 section 时，保留三星占位，不要留一片空白树区。
-    const footer = this.isStreaming && sections.length === 0
-      ? `<div class="summary-tree-loading">${renderStreamingSparkle()}</div>`
-      : "";
-    setTrustedInnerHTML(summaryElement, this.renderSummaryShell(summary.overview, sections, footer));
-    summaryElement.scrollTop = scrollTop;
-    this.updateScrollFadeState(summaryElement);
+  private replaceVisibleSummaryInPlace(summary: SummaryResult, showLoadingFooter = false): boolean {
+    const summaryEl = this.q(".summary");
+    if (!summaryEl || !this.canRenderSummaryPreview()) return false;
+    const scrollTop = summaryEl.scrollTop;
+    summaryEl.className = "summary"; summaryEl.removeAttribute("role"); summaryEl.removeAttribute("aria-label");
+    const sections = summary.sections.filter((s) => s.points.length > 0);
+    const shell = document.createElement("div"); shell.className = "summary-shell";
+    const ov = document.createElement("div"); ov.className = "overview";
+    const ovText = document.createElement("div"); ovText.className = "overview-text";
+    ovText.textContent = this.isStreaming ? (stripOverviewLabel(summary.overview).trim() || "正在生成…") : stripOverviewLabel(summary.overview);
+    ov.appendChild(ovText); shell.appendChild(ov);
+    const tree = document.createElement("div"); tree.className = "tree";
+    for (let i = 0; i < sections.length; i += 1) tree.appendChild(this.createStreamSectionEl(sections[i], i));
+    shell.appendChild(tree);
+    if (this.isStreaming && (showLoadingFooter || !sections.length)) {
+      const loading = document.createElement("div"); loading.className = "summary-tree-loading";
+      setTrustedInnerHTML(loading, renderStreamingSparkle()); shell.appendChild(loading);
+    }
+    summaryEl.replaceChildren(shell);
+    summaryEl.scrollTop = scrollTop; this.updateScrollFadeState(summaryEl);
     return true;
-  }
-
-  private removeStreamingSummaryChrome(): void {
-    this.root.querySelector(".summary-tree-loading")?.remove();
   }
 
   private ensureSummaryActionRailInPlace(): void {
-    if (this.root.querySelector(".floating-action-dock")) return;
-    const panel = this.root.querySelector<HTMLElement>(".panel");
+    if (this.q(".floating-action-dock")) return;
+    const panel = this.q(".panel");
     if (!panel) return;
-    const dock = this.createElementFromHtml(this.renderActionRail(true, false));
+    const dock = this.createElementFromHtml(this.renderActionRail(true, false, this.getActiveDockStatusText()));
     panel.appendChild(dock);
+    const copyBtn = dock.querySelector<HTMLElement>("[data-action='copy-summary']"), dlBtn = dock.querySelector<HTMLElement>("[data-action='download-summary']");
+    if (copyBtn) attachButtonWithInstantFeedback(copyBtn, () => void this.exportActiveContent("copy"));
+    if (dlBtn) attachButtonWithInstantFeedback(dlBtn, () => void this.exportActiveContent("download"));
+    bindIconTooltipGroup(dock, panel); this.syncToastBottomOffset();
+  }
 
-    const copyBtn = dock.querySelector<HTMLElement>("[data-action='copy-summary']");
-    if (copyBtn) attachButtonWithInstantFeedback(copyBtn, () => void this.copySummary());
+  private createStreamSectionEl(section: SummarySection, index: number): HTMLElement {
+    const el = document.createElement("section");
+    el.className = `tree-section section-${index % 4}`;
+    el.setAttribute("data-stream-section", String(index));
+    const node = document.createElement("div"); node.className = "node major";
+    const titleWrap = document.createElement("div"); titleWrap.className = "tree-section-title";
+    const h3 = document.createElement("h3"); h3.textContent = section.title;
+    titleWrap.appendChild(h3);
+    const ul = document.createElement("ul");
+    const sid = String(index);
+    for (let pi = 0; pi < section.points.length; pi += 1) ul.appendChild(this.createStreamPointEl(section.points[pi], 0, `${sid}.${pi}`));
+    el.append(node, titleWrap, ul);
+    this.caches.streamText.set(el, section.title); this.caches.secRefs.set(el, section); this.caches.childUl.set(el, ul);
+    return el;
+  }
 
-    const downloadBtn = dock.querySelector<HTMLElement>("[data-action='download-summary']");
-    if (downloadBtn) attachButtonWithInstantFeedback(downloadBtn, () => this.downloadSummary());
+  private createStreamPointEl(point: SummaryPoint, depth: number, streamPath: string): HTMLElement {
+    const li = document.createElement("li");
+    li.setAttribute("data-stream-point", streamPath);
+    const dot = document.createElement("span"); dot.className = "node minor";
+    li.appendChild(dot);
+    if (depth >= 1) {
+      const tl = this.resolveSummaryPointTimeline(point.text), src = tl?.sourceText ?? point.text;
+      const wrap = document.createElement("span"); wrap.className = "summary-child-jump";
+      const txt = document.createElement("span"); txt.className = "summary-child-jump-text"; txt.textContent = src;
+      wrap.appendChild(txt);
+      if (tl) { const ts = document.createElement("span"); ts.className = "summary-child-timestamp"; ts.textContent = `[${tl.label}]`; wrap.appendChild(ts); }
+      const btn = document.createElement("button"); btn.className = "summary-child-jump-button"; btn.type = "button";
+      btn.setAttribute("data-source-jump", src);
+      if (tl) { btn.setAttribute("data-source-jump-start", String(tl.start)); btn.setAttribute("aria-label", `跳到 ${tl.label}`); }
+      else btn.setAttribute("aria-label", "跳到来源");
+      btn.appendChild(cloneNavIcon());
+      wrap.appendChild(btn); li.appendChild(wrap);
+    } else {
+      const sp = document.createElement("span"); sp.textContent = point.text; li.appendChild(sp);
+    }
+    if (point.children?.length) {
+      const ul = document.createElement("ul"); ul.className = "children";
+      for (let ci = 0; ci < point.children.length; ci += 1) ul.appendChild(this.createStreamPointEl(point.children[ci], depth + 1, `${streamPath}.${ci}`));
+      li.appendChild(ul); this.caches.childUl.set(li, ul);
+    }
+    this.caches.streamText.set(li, point.text); this.caches.ptRefs.set(li, point);
+    return li;
   }
 
   private syncStreamingSections(tree: HTMLElement, sections: SummarySection[]): void {
-    sections.forEach((section, index) => {
-      const sectionId = String(index);
-      let sectionElement = this.findDirectStreamChild(tree, "streamSection", sectionId);
-
-      if (!sectionElement) {
-        sectionElement = this.createElementFromHtml(this.renderSection(section, index));
-        sectionElement.setAttribute("data-stream-entering", "true");
-        clearMotionAttribute(sectionElement, "data-stream-entering", STREAM_NODE_ENTER_MS);
+    const count = sections.length;
+    for (let i = 0; i < count; i += 1) {
+      const section = sections[i], sid = String(i), direct = tree.children[i] as HTMLElement | undefined;
+      let el = direct?.getAttribute("data-stream-section") === sid ? direct : findDirectStreamChild(tree, "data-stream-section", sid);
+      if (!el) {
+        el = this.createStreamSectionEl(section, i);
+        el.setAttribute("data-stream-entering", "true"); clearMotionAttribute(el, "data-stream-entering", STREAM_NODE_ENTER_MS);
       } else {
-        sectionElement.className = `tree-section section-${index % 4}`;
-        const heading = sectionElement.querySelector<HTMLElement>("h3");
-        if (heading) heading.textContent = section.title;
-        const pointList = this.findDirectChildByTag(sectionElement, "UL");
-        if (pointList) this.syncStreamingPoints(pointList, section.points, sectionId, 0);
-      }
-
-      if (tree.children[index] !== sectionElement) {
-        tree.insertBefore(sectionElement, tree.children[index] ?? null);
-      }
-    });
-
-    Array.from(tree.children).forEach((child) => {
-      if (
-        child instanceof HTMLElement &&
-        child.dataset.streamSection !== undefined &&
-        Number(child.dataset.streamSection) >= sections.length
-      ) {
-        child.remove();
-      }
-    });
-  }
-
-  private syncStreamingPoints(list: HTMLElement, points: SummaryPoint[], pathPrefix: string, depth: number): void {
-    points.forEach((point, index) => {
-      const pointPath = `${pathPrefix}.${index}`;
-      let pointElement = this.findDirectStreamChild(list, "streamPoint", pointPath);
-
-      if (!pointElement) {
-        pointElement = this.createElementFromHtml(this.renderPoint(point, depth, pointPath));
-        pointElement.setAttribute("data-stream-entering", "true");
-        clearMotionAttribute(pointElement, "data-stream-entering", STREAM_NODE_ENTER_MS);
-      } else {
-        this.updateStreamingPointText(pointElement, point, depth);
-        const children = point.children ?? [];
-        let childList = this.findDirectChildByTag(pointElement, "UL");
-        if (children.length > 0) {
-          if (!childList) {
-            childList = document.createElement("ul");
-            childList.className = "children";
-            pointElement.appendChild(childList);
-          }
-          this.syncStreamingPoints(childList, children, pointPath, depth + 1);
-        } else {
-          childList?.remove();
+        const cls = `tree-section section-${i % 4}`;
+        if (el.className !== cls) el.className = cls;
+        if (this.caches.secRefs.get(el) !== section) {
+          if (this.caches.streamText.get(el) !== section.title) { const h3 = el.querySelector<HTMLElement>("h3"); if (h3) h3.textContent = section.title; this.caches.streamText.set(el, section.title); }
+          const ul = this.getCachedUl(el); if (ul) this.syncStreamingPoints(ul, section.points, sid, 0);
+          this.caches.secRefs.set(el, section);
         }
       }
+      if (tree.children[i] !== el) tree.insertBefore(el, tree.children[i] ?? null);
+    }
+    trimStreamTail(tree, count, "data-stream-section");
+  }
 
-      if (list.children[index] !== pointElement) {
-        list.insertBefore(pointElement, list.children[index] ?? null);
+  private syncStreamingPoints(list: HTMLElement, points: SummaryPoint[], prefix: string, depth: number): void {
+    const count = points.length;
+    for (let i = 0; i < count; i += 1) {
+      const point = points[i], pPath = `${prefix}.${i}`, direct = list.children[i] as HTMLElement | undefined;
+      let el = direct?.getAttribute("data-stream-point") === pPath ? direct : findDirectStreamChild(list, "data-stream-point", pPath);
+      if (!el) {
+        el = this.createStreamPointEl(point, depth, pPath);
+        el.setAttribute("data-stream-entering", "true"); clearMotionAttribute(el, "data-stream-entering", STREAM_NODE_ENTER_MS);
+      } else if (this.caches.ptRefs.get(el) !== point) {
+        if (this.caches.streamText.get(el) !== point.text) { this.updateStreamingPointText(el, point, depth); this.caches.streamText.set(el, point.text); }
+        let childUl = this.getCachedUl(el);
+        if (point.children?.length) {
+          if (!childUl) { childUl = document.createElement("ul"); childUl.className = "children"; el.appendChild(childUl); this.caches.childUl.set(el, childUl); }
+          this.syncStreamingPoints(childUl, point.children, pPath, depth + 1);
+        } else if (childUl) { childUl.remove(); this.caches.childUl.delete(el); }
+        this.caches.ptRefs.set(el, point);
       }
-    });
-
-    Array.from(list.children).forEach((child) => {
-      if (
-        child instanceof HTMLElement &&
-        child.dataset.streamPoint !== undefined &&
-        !points.some((_point, index) => child.dataset.streamPoint === `${pathPrefix}.${index}`)
-      ) {
-        child.remove();
-      }
-    });
-  }
-
-  private updateStreamingPointText(pointElement: HTMLElement, point: SummaryPoint, depth: number): void {
-    if (depth >= 1) {
-      const jumpText = pointElement.querySelector<HTMLElement>(":scope > .summary-child-jump .summary-child-jump-text");
-      const jumpButton = pointElement.querySelector<HTMLElement>(":scope > .summary-child-jump .summary-child-jump-button");
-      const timeline = this.resolveSummaryPointTimeline(point.text);
-      const sourceText = timeline?.sourceText ?? point.text;
-      if (jumpText) jumpText.textContent = sourceText;
-      let timestamp = pointElement.querySelector<HTMLElement>(":scope > .summary-child-jump .summary-child-timestamp");
-      if (timeline) {
-        if (!timestamp) {
-          timestamp = document.createElement("span");
-          timestamp.className = "summary-child-timestamp";
-          jumpButton?.before(timestamp);
-        }
-        timestamp.textContent = `[${timeline.label}]`;
-      } else {
-        timestamp?.remove();
-      }
-      if (jumpButton) {
-        jumpButton.dataset.sourceJump = sourceText;
-        if (timeline) {
-          jumpButton.dataset.sourceJumpStart = String(timeline.start);
-          jumpButton.setAttribute("aria-label", `跳转到 ${timeline.label}`);
-        } else {
-          delete jumpButton.dataset.sourceJumpStart;
-          jumpButton.setAttribute("aria-label", "跳转到来源");
-        }
-      }
-      return;
+      if (list.children[i] !== el) list.insertBefore(el, list.children[i] ?? null);
     }
-
-    const textElement = Array.from(pointElement.children).find((child): child is HTMLElement => (
-      child instanceof HTMLElement &&
-      child.tagName === "SPAN" &&
-      !child.classList.contains("node")
-    ));
-    if (textElement) textElement.textContent = point.text;
+    trimStreamTail(list, count, "data-stream-point");
   }
 
-  private findDirectStreamChild(parent: HTMLElement, key: "streamSection" | "streamPoint", value: string): HTMLElement | undefined {
-    return Array.from(parent.children).find((child): child is HTMLElement => (
-      child instanceof HTMLElement &&
-      child.dataset[key] === value
-    ));
-  }
-
-  private findDirectChildByTag(parent: HTMLElement, tagName: string): HTMLElement | undefined {
-    return Array.from(parent.children).find((child): child is HTMLElement => (
-      child instanceof HTMLElement &&
-      child.tagName === tagName
-    ));
-  }
-
-  private createElementFromHtml(html: string): HTMLElement {
-    const template = document.createElement("template");
-    setTrustedInnerHTML(template, html.trim());
-    return template.content.firstElementChild as HTMLElement;
-  }
-
-  async mount(): Promise<boolean> {
-    if (this.mounted) return false;
-    this.mounted = true;
-    this.element.style.position = "fixed";
-    this.element.style.zIndex = "2147483647";
-    this.element.style.top = "18px";
-    this.element.style.right = "18px";
-    this.element.style.setProperty("visibility", "visible", "important");
-    await Promise.all([this.loadSettings(), this.restorePanelState()]);
-    this.render();
-    mountToaster(this.root);
-    return true;
-  }
-
-  async open(autoSummarize: boolean, options: PanelOpenOptions = {}): Promise<void> {
-    const trace = this.summaryGenerationPromise ? undefined : this.fullChain.start();
-    let settingsLoadedDuringMount = false;
-    try {
-      settingsLoadedDuringMount = await this.fullChain.timeStage("mount", () => this.mount());
-    } catch (error) {
-      this.fullChain.finish("error", false, { stage: "mount", error });
-      throw error;
-    }
-    this.clearPanelCloseTimer();
-    this.element.removeAttribute("data-closing");
-    const shouldAnimateOpen = options.animate !== false && this.element.getAttribute("data-open") !== "true" && !prefersReducedMotion();
-    if (!this.geometry.userResizedPanelHeight) {
-      this.element.style.height = "calc(100vh - 40px)";
-    }
-    this.element.style.setProperty("visibility", "visible", "important");
-    this.element.setAttribute("data-open", "true");
-    if (shouldAnimateOpen) {
-      const panel = this.root.querySelector<HTMLElement>(".panel");
-      if (panel) animatePanelOpen(panel, false);
-    } else if (options.animate !== false) {
-      // Reduced motion - cross-fade
-      const panel = this.root.querySelector<HTMLElement>(".panel");
-      if (panel) animatePanelOpen(panel, true);
-    } else {
-      // No animation - instant
-      const panel = this.root.querySelector<HTMLElement>(".panel");
-      if (panel) {
-        panel.style.opacity = "1";
-        panel.style.transform = "none";
-      }
-    }
-    this.collapsed = false;
-    this.panelView = "content";
-    this.activeView = "summary";
-    this.resetSourceDerivedState();
-    if (this.summaryGenerationPromise) {
-      this.render();
-      return;
-    }
-
-    try {
-      await this.fullChain.timeStage("settings", () => settingsLoadedDuringMount ? Promise.resolve() : this.loadSettings());
-      await this.fullChain.timeStage("cache", () => this.loadCache(), () => ({ hit: Boolean(this.cache?.summary) }));
-    } catch (error) {
-      this.fullChain.finish("error", false, { stage: this.fullChain.stageFailed("settings") ? "settings" : "cache", error });
-      throw error;
-    }
-    if (this.cache?.summary) {
-      this.status = "ready";
-      this.fullChain.setSourceKind(this.cache.source.sourceKind);
-      this.fullChain.finish("cache-hit", true);
-      this.render();
-      if (autoSummarize && shouldRevalidateBilibiliFallbackCache(this.cache)) {
-        void this.revalidateBilibiliFallbackCache();
-      }
-      return;
-    }
-
-    if (autoSummarize) {
-      void this.generateSummary();
-      return;
-    }
-
-    if (trace) this.fullChain.clear(trace);
-    this.render();
-  }
-
-  isOpen(): boolean {
-    return this.element.isConnected && this.element.getAttribute("data-open") === "true";
-  }
-
-  /**
-   * 已打开则关闭；未打开则以「不带动画」的既有快捷键语义打开。
-   * autoSummarize 只在打开分支被读取——由调用方按既有规则决定，toggle 不读面板设置。
-   */
-  toggle(autoSummarize = true): void {
-    if (this.isOpen()) {
-      this.close();
-      return;
-    }
-    void this.open(autoSummarize, { animate: false });
-  }
-
-  close(): void {
-    this.clearPanelCloseTimer();
-    this.element.removeAttribute("data-opening");
-    this.trackedVideo?.removeEventListener("timeupdate", this.handleVideoTimeUpdate);
-    this.trackedVideo = undefined;
-    const shouldAnimateClose = this.element.getAttribute("data-open") === "true" && !prefersReducedMotion();
-    const reducedMotion = this.element.getAttribute("data-open") === "true" && prefersReducedMotion();
-
-    if (!shouldAnimateClose && !reducedMotion) {
-      this.element.removeAttribute("data-open");
-      this.element.removeAttribute("data-closing");
-      const panel = this.root.querySelector<HTMLElement>(".panel");
-      if (panel) stopPanelAnimation(panel);
-      return;
-    }
-
-    const panel = this.root.querySelector<HTMLElement>(".panel");
-    if (!panel) {
-      this.element.removeAttribute("data-open");
-      return;
-    }
-
-    this.element.setAttribute("data-closing", "true");
-    animatePanelClose(panel, () => {
-      this.element.removeAttribute("data-open");
-      this.element.removeAttribute("data-closing");
-    }, reducedMotion);
-  }
-
-  private clearPanelCloseTimer(): void {
-    if (this.panelCloseTimer === undefined) return;
-    window.clearTimeout(this.panelCloseTimer);
-    this.panelCloseTimer = undefined;
-  }
-
-  private async loadSettings(): Promise<void> {
-    const [settings, providers, commandShortcuts] = await Promise.all([
-      getSettings(),
-      getProviders(),
-      this.loadCommandShortcuts()
-    ]);
-    this.settings = settings;
-    this.providers = providers;
-    this.commandShortcuts = commandShortcuts;
-  }
-
-  private async loadCommandShortcuts(): Promise<Record<string, string>> {
-    try {
-      const response = await getCommandShortcuts();
-      return response.shortcuts && typeof response.shortcuts === "object" ? response.shortcuts : {};
-    } catch {
-      return {};
-    }
-  }
-
-  private async refreshCommandShortcutsInSettings(): Promise<void> {
-    if (this.panelView !== "settings") return;
-    this.commandShortcuts = await this.loadCommandShortcuts();
-    if (this.panelView !== "settings") return;
-    const shortcutInput = this.root.querySelector<HTMLInputElement>("[data-panel-command-shortcut='_execute_action']");
-    if (shortcutInput) {
-      shortcutInput.value = this.commandShortcuts["_execute_action"] || "未设置";
-      return;
-    }
-    this.renderSettingsInPlace();
-  }
-
-  private async loadCache(): Promise<void> {
-    const response = await getPageCache(location.href);
-    const rawCache = response.cache?.source.sourceKind === "bilibili-official-summary"
-      ? undefined
-      : response.cache;
-    const storedCache = rawCache?.summary
-      ? { ...rawCache, summary: mergeSummaryWithMeaningfulFallback(rawCache.summary) }
-      : rawCache;
-    const staleSummary = Boolean(storedCache?.summary && !hasMeaningfulSummary(storedCache.summary));
-    if (staleSummary) await clearPageCache(location.href);
-    const cache = staleSummary && storedCache ? { source: storedCache.source } : storedCache;
-    if (cache?.source.url !== this.cache?.source.url) this.resetSourceDerivedState();
-    this.cache = cache;
-  }
-
-  private async revalidateBilibiliFallbackCache(): Promise<void> {
-    if (this.summaryGenerationPromise) return this.summaryGenerationPromise;
-
-    const revalidation = this.runBilibiliFallbackCacheRevalidation();
-    this.summaryGenerationPromise = revalidation;
-    try {
-      await revalidation;
-    } finally {
-      if (this.summaryGenerationPromise === revalidation) this.summaryGenerationPromise = undefined;
-    }
-  }
-
-  private async runBilibiliFallbackCacheRevalidation(): Promise<void> {
-    const previousCache = this.cache;
-    if (!previousCache?.summary) return;
-
-    const trace = this.fullChain.ensure();
-    let source: SourcePayload;
-    try {
-      source = await this.extractCurrentSourceWithTrace();
-    } catch (error) {
-      this.fullChain.finish("error", false, { stage: "extraction", error });
-      this.render();
-      console.warn(
-        "[YouMind] bilibili fallback cache revalidation failed",
-        error instanceof Error ? error.message : String(error)
-      );
-      return;
-    }
-    if (source.sourceKind !== "bilibili-transcript") {
-      if (source.sourceKind === "fallback") {
-        this.cache = {
-          ...previousCache,
-          source: {
-            ...previousCache.source,
-            warning: source.warning,
-            extractionDiagnostics: source.extractionDiagnostics
-          }
-        };
-        this.status = "ready";
-      }
-      this.fullChain.clear(trace);
-      this.render();
-      return;
-    }
-
-    try {
-      await this.generateSummaryForSource(source);
-    } catch (error) {
-      this.resetSummaryStreamState();
-      this.cache = previousCache;
-      this.status = "ready";
-      this.error = "";
-      this.fullChain.finish("error", false, { stage: "summary", error });
-      this.render();
-      console.warn(
-        "[YouMind] bilibili transcript cache upgrade failed",
-        error instanceof Error ? error.message : String(error)
-      );
-    }
-  }
-
-  private async restorePanelState(): Promise<void> {
-    const response = await getPanelState(location.hostname);
-    const state = response.state;
-    if (!state) return;
-
-    if (typeof state.left === "number" && typeof state.top === "number") {
-      // Clamp restored position to viewport bounds to prevent panel from being stuck off-screen
-      const panelWidth = this.element.offsetWidth || 400;
-      const panelHeight = this.element.offsetHeight || 600;
-      const maxLeft = window.innerWidth - panelWidth - 8;
-      const maxTop = window.innerHeight - panelHeight - 8;
-      const clampedLeft = Math.max(8, Math.min(state.left, maxLeft));
-      const clampedTop = Math.max(8, Math.min(state.top, maxTop));
-
-      this.element.style.left = `${clampedLeft}px`;
-      this.element.style.top = `${clampedTop}px`;
-      this.element.style.right = "auto";
-    }
-    this.collapsed = false;
-  }
-
-  private async persistPanelState(): Promise<void> {
-    await savePanelState(location.hostname, {
-      left: this.element.offsetLeft,
-      top: this.element.offsetTop,
-      collapsed: false
-    });
-  }
-
-  private async extractCurrentSourceWithTrace(): Promise<SourcePayload> {
-    this.fullChain.ensure();
-    const startedAt = Date.now();
-    try {
-      const source = await extractCurrentSource();
-      this.fullChain.setSourceKind(source.sourceKind);
-      this.fullChain.recordStage("extraction", {
-        ok: true,
-        durationMs: elapsedMs(startedAt),
-        route: fullChainSourceRoute(source)
-      });
-      return source;
-    } catch (error) {
-      this.fullChain.recordStage("extraction", {
-        ok: false,
-        durationMs: elapsedMs(startedAt),
-        route: "unknown"
-      });
-      throw error;
-    }
-  }
-
-  private async generateSummary(): Promise<void> {
-    if (this.summaryGenerationPromise) return this.summaryGenerationPromise;
-
-    const generation = this.runGenerateSummary();
-    this.summaryGenerationPromise = generation;
-    try {
-      await generation;
-    } finally {
-      if (this.summaryGenerationPromise === generation) this.summaryGenerationPromise = undefined;
-    }
-  }
-
-  private async runSummaryWorkSerially(action: () => Promise<void>, kind?: SummaryWorkKind): Promise<void> {
-    const existing = kind ? this.summaryWorkByKind.get(kind) : undefined;
-    if (existing) return existing;
-
-    const previous = this.summaryGenerationPromise;
-    const generation = (async () => {
-      if (previous) {
-        try {
-          await previous;
-        } catch {
-          // Explicit work may continue after the previous attempt has rendered its own failure state.
-        }
-      }
-      await action();
-    })();
-    if (kind) this.summaryWorkByKind.set(kind, generation);
-    this.summaryGenerationPromise = generation;
-    try {
-      await generation;
-    } finally {
-      if (kind && this.summaryWorkByKind.get(kind) === generation) this.summaryWorkByKind.delete(kind);
-      if (this.summaryGenerationPromise === generation) this.summaryGenerationPromise = undefined;
-    }
-  }
-
-  private async runGenerateSummary(): Promise<void> {
-    try {
-      this.status = "extracting";
-      this.error = "";
-      this.panelView = "content";
-      this.activeView = "summary";
-      this.resetSourceDerivedState();
-      this.cache = undefined;
-      this.render();
-
-      const source = await this.extractCurrentSourceWithTrace();
-      await this.generateSummaryForSource(source);
-    } catch (error) {
-      this.resetSummaryStreamState();
-      this.status = "error";
-      this.error = error instanceof Error ? error.message : String(error);
-      const stage = this.fullChain.resolveErrorStage();
-      this.fullChain.finish("error", false, { stage, error });
-      this.render();
-    }
-  }
-
-  private async generateSummaryForSource(source: SourcePayload, options: GenerateSummaryForSourceOptions = {}): Promise<void> {
-    this.resetSourceDerivedState();
-    this.cache = { source };
-    this.status = "generating";
-    this.clearSummarySkeletonTimer();
-    this.summarySkeletonExpired = false;
-    this.summaryStream.reset();
-    this.summaryRequestId = createPanelRequestId("summary");
-    this.isStreaming = true;
-    this.startSummarySkeletonTimer();
-    this.render();
-
-    const trace = this.fullChain.ensure();
-    trace.sourceKind = source.sourceKind;
-    if (!trace.stages.extraction) {
-      this.fullChain.recordStage("extraction", { ok: true, durationMs: 0, route: fullChainSourceRoute(source) });
-    }
-    const summaryStartedAt = Date.now();
-    let response: Awaited<ReturnType<typeof generateSummary>>;
-    let nextCache: PageCache;
-    try {
-      response = await generateSummary(source, this.summaryRequestId, trace.traceId, options.cachePolicy);
-      nextCache = this.mergeCacheWithStreamFallback(response.cache);
-      this.fullChain.recordStage("summary", {
-        ok: true,
-        durationMs: elapsedMs(summaryStartedAt),
-        ...(response.meta?.timing?.providerFirstChunkMs !== undefined ? { providerFirstChunkMs: response.meta.timing.providerFirstChunkMs } : {}),
-        ...(response.meta?.timing?.providerDurationMs !== undefined ? { providerDurationMs: response.meta.timing.providerDurationMs } : {}),
-        ...(response.meta?.timing?.parseDurationMs !== undefined ? { parseDurationMs: response.meta.timing.parseDurationMs } : {})
-      });
-    } catch (error) {
-      this.fullChain.recordStage("summary", { ok: false, durationMs: elapsedMs(summaryStartedAt) });
-      throw error;
-    }
-    this.resetSummaryStreamState();
-    this.cache = nextCache;
-    this.status = "ready";
-    const renderStartedAt = Date.now();
-    const completedInPlace = this.completeSummaryGenerationInPlace(nextCache);
-    this.fullChain.recordStage("render", { ok: true, durationMs: elapsedMs(renderStartedAt) });
-    this.fullChain.finish("generated", true);
-    if (completedInPlace) {
-      this.updateSourceChromeInPlace();
-      return;
-    }
-    if (this.panelView === "content" && this.activeView !== "summary") return;
-    this.render();
-  }
-
-  private async regenerateSummaryWithoutClearing(): Promise<void> {
-    if (this.summaryGenerationPromise) return this.summaryGenerationPromise;
-    const generation = this.runRegenerateSummaryWithoutClearing();
-    this.summaryGenerationPromise = generation;
-    try {
-      await generation;
-    } finally {
-      if (this.summaryGenerationPromise === generation) this.summaryGenerationPromise = undefined;
-    }
-  }
-
-  private async runRegenerateSummaryWithoutClearing(): Promise<void> {
-    const scrollTop = this.root.querySelector<HTMLElement>(".summary, .subtitle-view")?.scrollTop ?? 0;
-    const chromeHidden = this.summaryChromeHidden;
-    const previousCache = this.cache;
-    this.sourceTextViewOpen = false;
-    try {
-      this.error = "";
-      this.panelView = "content";
-      this.activeView = "summary";
-      this.resetSourceDerivedState();
-      this.resetSummaryStreamState();
-      this.status = "extracting";
-      this.renderContentPreservingScroll(scrollTop);
-      const source = await this.extractCurrentSourceWithTrace();
-      await this.generateSummaryForSource(source);
-      this.summaryChromeHidden = chromeHidden;
-      this.root.querySelector(".panel")?.classList.toggle("scrolled", chromeHidden);
-    } catch (error) {
-      this.resetSummaryStreamState();
-      const message = error instanceof Error ? error.message : String(error);
-      const stage = this.fullChain.resolveErrorStage();
-      this.fullChain.finish("error", false, { stage, error });
-      if (previousCache?.summary) {
-        this.cache = previousCache;
-        this.status = "ready";
-        this.error = "";
-      } else {
-        this.status = "error";
-        this.error = message;
-      }
-      this.renderContentPreservingScroll(scrollTop);
-    }
-  }
-
-  private refreshSource(): Promise<void> {
-    return this.runSummaryWorkSerially(() => this.runRefreshSource(), "refresh-source");
-  }
-
-  private async runRefreshSource(): Promise<void> {
-    if (this.sourceRefreshState === "loading") return;
-    const scrollTop = this.root.querySelector<HTMLElement>(".summary, .subtitle-view")?.scrollTop ?? 0;
-    if (this.sourceRefreshTimer !== undefined) {
-      window.clearTimeout(this.sourceRefreshTimer);
-      this.sourceRefreshTimer = undefined;
-    }
-    this.sourceRefreshState = "loading";
-    this.updateSourceRefreshButton();
-
-    try {
-      const previousCache = this.cache;
-      const previousSource = previousCache?.source;
-      const source = await extractCurrentSource({ stabilize: true });
-      if (
-        previousSource?.sourceKind !== source.sourceKind ||
-        JSON.stringify(previousSource?.segments ?? []) !== JSON.stringify(source.segments ?? []) ||
-        (previousSource?.sourceMarkdown ?? previousSource?.text ?? "").trim() !== (source?.sourceMarkdown ?? source?.text ?? "").trim()
-      ) {
-        this.resetSourceDerivedState();
-      }
-      if (previousCache?.summary && previousSource && !isSameSummarySource(previousSource, source)) {
-        this.resetSourceDerivedState();
-        await this.generateSummaryForSource(source);
-        this.sourceRefreshState = "success";
-        this.updateSourceRefreshButton();
-        return;
-      }
-      this.cache = {
-        ...(previousCache ?? {}),
-        source
-      };
-      this.status = this.cache.summary ? "ready" : this.status;
-      this.sourceRefreshState = "success";
-      if (!this.updateSourceChromeInPlace()) {
-        this.renderContentPreservingScroll(scrollTop);
-      }
-      this.updateSourceRefreshButton();
-    } catch {
-      this.sourceRefreshState = "failure";
-      this.updateSourceRefreshButton();
-    } finally {
-      this.sourceRefreshTimer = window.setTimeout(() => {
-        this.sourceRefreshState = undefined;
-        this.sourceRefreshTimer = undefined;
-        this.updateSourceRefreshButton();
-      }, 900);
-    }
-  }
-
-  private updateSourceChromeInPlace(): boolean {
-    const source = this.cache?.source;
-    if (!source || this.panelView !== "content") return false;
-    const panel = this.root.querySelector<HTMLElement>(".panel");
-    const summary = this.root.querySelector<HTMLElement>(".summary");
-    if (!panel || !summary || summary.classList.contains("subtitle-view")) return false;
-
-    const titleText = this.root.querySelector<HTMLElement>(".page-title-text");
-    if (titleText) titleText.textContent = source.title || document.title || "当前页面";
-    const metaRow = this.root.querySelector<HTMLElement>(".page-meta-row");
-    if (metaRow) {
-      setTrustedInnerHTML(metaRow, this.renderPageMetaRow(source.authorName));
-    }
-    return true;
-  }
-
-  private renderPageMetaRow(authorName: string | undefined): string {
-    if (!authorName) return "";
-    return `<span class="page-meta-row"><span class="page-author">${escapeHtml(authorName)}</span></span>`;
-  }
-
-  private updateSourceRefreshButton(): void {
-    const button = this.root.querySelector<HTMLButtonElement>("[data-action='refresh-source']");
-    if (!button) return;
-    const stateClass = this.sourceRefreshState ? ` source-refresh-${this.sourceRefreshState}` : "";
-    button.className = `icon-button${stateClass}`;
-    setTrustedInnerHTML(
-      button,
-      this.sourceRefreshState === "success"
-        ? renderLucideIcon("check")
-        : this.sourceRefreshState === "failure"
-          ? renderLucideIcon("x")
-          : renderLucideIcon("refresh-cw")
-    );
-  }
-
-
-  private render(): void {
-    const settings = this.settings;
-    const theme = settings ? resolveTheme(settings) : "dark";
-    const cache = this.cache;
-    const summary = cache?.summary;
-
-    this.element.setAttribute("data-theme", theme);
-    this.collapsed = false;
-    this.element.toggleAttribute("data-collapsed", this.collapsed);
-
-    const panelContent = this.panelView === "settings"
-      ? `${this.renderSettingsPanel()}${this.providerModelMenu.renderCandidates()}`
-      : `
-        <header class="topbar" data-drag-handle>
-          <div class="brand">
-            ${this.renderModelSelect()}
-          </div>
-          <div class="thinking-slot">
-            ${this.renderThinkingLevelSelect()}
-          </div>
-          <div class="top-actions">
-            <button class="icon-button" data-action="settings" aria-label="设置">${renderLucideIcon("settings")}</button>
-            <button class="icon-button${this.topActionFeedback === "refresh" ? " spinning" : ""}" data-action="refresh" aria-label="重新生成摘要">${renderLucideIcon("refresh-cw")}</button>
-            <button class="icon-button" data-action="close" aria-label="关闭">${renderLucideIcon("x")}</button>
-          </div>
-        </header>
-        ${this.renderBody(summary)}
-      `;
-
-    const panelHtml = `
-      <section class="panel" role="dialog" aria-label="摘意摘要浮窗">
-        ${panelContent}
-      </section>
-      ${this.diagnosticModalOpen ? this.renderDiagnosticModal() : ""}
-    `;
-
-    const existingStyle = this.root.querySelector("style");
-    if (existingStyle) {
-      // Subsequent render: keep the <style> element, only replace the panel section.
-      // Avoids re-parsing 3000+ lines of CSS on every state change.
-      const existingPanel = this.root.querySelector(".panel");
-      if (existingPanel) {
-        setTrustedInnerHTML(existingPanel as HTMLElement, panelContent);
-      } else {
-        existingStyle.insertAdjacentHTML("afterend", panelHtml);
-      }
-    } else {
-      // First render: inject both <style> and <section>.
-      setTrustedInnerHTML(this.root, `
-        <style>${panelCss}</style>
-        ${panelHtml}
-      `);
-    }
-
-    applyNoTranslate(this.element);
-    Array.from(this.root.children).forEach((child) => {
-      if (child.tagName !== "STYLE" && child.tagName !== "LINK") applyNoTranslate(child);
-    });
-
-    this.bindEmptyCoverFallback();
-    this.bindEvents();
-    this.settingsEntering = false;
-    if (this.panelView === "content") this.resetSummaryScroll();
-
-    // 延迟清除 contentViewEntering,让 @starting-style 有时间触发
-    if (this.contentViewEntering) {
-      const view = this.root.querySelector(".content-view.entering");
-      if (view) {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            this.contentViewEntering = false;
-            view.classList.remove("entering");
-          });
-        });
-      } else {
-        this.contentViewEntering = false;
-      }
-    }
-  }
-
-  private renderSettingsInPlace(scrollTop = this.root.querySelector<HTMLElement>(".panel-settings")?.scrollTop ?? 0): void {
-    if (this.settingsExiting) return;
-    this.render();
-    if (this.panelView !== "settings") return;
-    const settingsPanel = this.root.querySelector<HTMLElement>(".panel-settings");
-    if (settingsPanel) settingsPanel.scrollTop = scrollTop;
-  }
-
-  private renderContentPreservingScroll(scrollTop = this.root.querySelector<HTMLElement>(".summary, .subtitle-view")?.scrollTop ?? 0): void {
-    const chromeHidden = this.summaryChromeHidden;
-    this.render();
-    if (this.panelView !== "content") return;
-    this.summaryChromeHidden = chromeHidden;
-    this.root.querySelector(".panel")?.classList.toggle("scrolled", chromeHidden);
-    const scrollContainer = this.root.querySelector<HTMLElement>(".summary, .subtitle-view");
-    if (!scrollContainer) return;
-    scrollContainer.scrollTop = scrollTop;
-    this.lastSummaryScrollTop = scrollTop;
-    if (scrollContainer.classList.contains("subtitle-view")) {
-      this.lastSubtitleScrollTop = scrollTop;
-      this.lastSubtitleManualScrollAt = Date.now();
-    }
-    this.updateScrollFadeState(scrollContainer);
-  }
-
-  private renderBody(summary: PageCache["summary"]): string {
-    const cache = this.cache;
-    const title = cache?.source.title || document.title || "当前页面";
-    const titleVisual = this.resolveTitleVisual(cache?.source);
-    const authorName = cache?.source.authorName;
-    const showLoading = this.status === "extracting" || this.status === "generating";
-    const showSubtitleTab = Boolean(cache?.source && isTranscriptSource(cache.source.sourceKind));
-    const activeContentView: ContentView = showSubtitleTab && this.activeView === "subtitle" ? "subtitle" : "summary";
-    const showSummaryActions = activeContentView === "summary" && Boolean(summary && !this.isStreaming);
-    const showSubtitleActions = Boolean(activeContentView === "subtitle" && cache?.source.segments?.length);
-    const contentViewClass = [
-      "content-view",
-      `content-view-${activeContentView}`,
-      this.contentViewEntering ? "entering" : ""
-    ].filter(Boolean).join(" ");
-    // 标题动作：无来源时纯文本；摘要视图点击打开正文，正文视图点击返回摘要
-    const titleAction = !cache?.source
-      ? ""
-      : this.sourceTextViewOpen
-        ? "close-source-text-view"
-        : "show-source-text";
-    const titleHtml = titleAction
-      ? `<button class="page-title-text" data-action="${titleAction}" type="button" aria-label="${titleAction === "close-source-text-view" ? "返回摘要" : "查看正文"}">${escapeHtml(title)}</button>`
-      : `<span class="page-title-text">${escapeHtml(title)}</span>`;
-    const pageTitleRowHtml = `
-      <div class="page-row">
-        <div class="page-title">
-          ${titleVisual ? `<img src="${escapeAttribute(titleVisual)}" alt="" />` : `<span class="leaf" aria-hidden="true"></span>`}
-          <span class="page-title-copy">
-            ${titleHtml}
-            ${this.renderPageMetaRow(authorName)}
-          </span>
-        </div>
-      </div>`;
-
-    // 如果正文视图打开，直接显示正文
-    if (this.sourceTextViewOpen && cache?.source) {
-      const sourceViewClasses = [
-        "source-text-view-wrapper",
-        this.sourceTextViewEntering ? "entering" : ""
-      ].filter(Boolean).join(" ");
-
-      return `
-        <main class="panel-body">
-          ${pageTitleRowHtml}
-          <div class="${sourceViewClasses}">
-            <div class="source-text-view-header">
-              <h2>正文 <span class="source-text-count">${formatCharacterCount(cache.source.text.length)}</span></h2>
-              <div class="source-text-view-actions">
-                <button class="icon-button${this.sourceRefreshState ? ` source-refresh-${this.sourceRefreshState}` : ""}" data-action="refresh-source" type="button" aria-label="${isTranscriptSource(cache.source.sourceKind) ? "重新读取字幕" : "重新读取正文"}">
-                  ${this.sourceRefreshState === "success" ? renderLucideIcon("check") : this.sourceRefreshState === "failure" ? renderLucideIcon("x") : renderLucideIcon("refresh-cw")}
-                </button>
-                <button class="icon-button" data-action="copy-source-text" type="button" aria-label="复制正文">${renderLucideIcon("copy")}</button>
-                <button class="icon-button" data-action="download-source-text" type="button" aria-label="下载正文">${renderLucideIcon("download")}</button>
-                <button class="icon-button" data-action="close-source-text-view" type="button" aria-label="返回摘要">${renderLucideIcon("chevron-down")}</button>
-              </div>
-            </div>
-        <div class="source-text-view">
-          <div class="md-body">${renderMarkdown((cache.source?.sourceMarkdown ?? cache.source?.text ?? "").trim())}</div>
-        </div>
-            </div>
-          </div>
-        </main>
-      `;
-    }
-
-    return `
-      ${pageTitleRowHtml}
-      ${cache?.source.warning ? `<div class="warning-line">${escapeHtml(cache.source.warning)}</div>` : ""}
-      <nav class="tabs" aria-label="内容视图">
-        <button class="tab ${activeContentView === "summary" ? "active" : ""}" data-action="view-summary" type="button">${renderSummaryStarIcon()}摘要</button>
-        ${showSubtitleTab ? `<button class="tab ${activeContentView === "subtitle" ? "active" : ""}" data-action="view-subtitle" type="button">${renderLucideIcon("captions")}字幕</button>` : ""}
-      </nav>
-      ${this.status === "error" && activeContentView === "summary" && this.hasConfiguredProvider() ? this.renderError() : ""}
-      <div class="${contentViewClass}">
-        ${
-        activeContentView === "subtitle"
-          ? this.subtitleTransform.renderView(this.findActiveSubtitleIndex(document.querySelector("video")?.currentTime ?? -1), this.cache?.source.text)
-          : showLoading
-              ? this.renderStreamPreview()
-              : summary
-                ? this.renderSummaryView(summary)
-                : this.hasConfiguredProvider()
-                  ? this.renderEmpty()
-                  : this.renderSetup()
-        }
-      </div>
-      ${showSummaryActions || showSubtitleActions ? this.renderActionRail(showSummaryActions, showSubtitleActions) : ""}
-      ${this.diagnosticModalOpen ? this.renderDiagnosticModal() : ""}
-    `;
-  }
-
-  private resolveTitleVisual(source: SourcePayload | undefined): string | undefined {
-    if (!source) return undefined;
-    return source.authorAvatar || source.favicon;
-  }
-
-  private resolveHeaderModelContext(): {
-    providers: ProviderSettings;
-    currentProvider: ProviderId;
-    currentConfig?: ProviderSettings[ProviderId];
-    currentModels: ModelInfo[];
-  } | undefined {
-    if (!this.settings || !this.providers) {
-      return undefined;
-    }
-
-    const providers = sanitizePanelProviders(this.providers);
-    const currentProvider = this.resolveModelSelectProviderId(providers);
-    const currentConfig = this.resolveWebProviderConfig(currentProvider) ?? providers[currentProvider];
-    const currentModels = currentConfig ? panelVisibleModels(currentConfig).filter((model) => model.id.trim()) : [];
-    return { providers, currentProvider, currentConfig, currentModels };
-  }
-
-  private resolveWebProviderConfig(providerId: ProviderId): ProviderSettings[ProviderId] | undefined {
-    if (providerId === DEEPSEEK_WEB_PROVIDER_ID) {
-      return createDeepSeekWebProviderConfig(
-        this.providers?.[DEEPSEEK_WEB_PROVIDER_ID]?.selectedModel ?? DEEPSEEK_WEB_MODELS[0]?.id ?? "",
-        this.settings?.deepseekWebModels
-      );
+  private getCachedUl(parent: HTMLElement): HTMLElement | undefined {
+    const cached = this.caches.childUl.get(parent);
+    if (cached && cached.parentElement === parent) return cached;
+    for (let i = 0; i < parent.children.length; i += 1) {
+      const c = parent.children[i]; if (c instanceof HTMLElement && c.tagName === "UL") { this.caches.childUl.set(parent, c); return c; }
     }
     return undefined;
   }
 
-  private renderModelSelect(): string {
-    const context = this.resolveHeaderModelContext();
-    if (!context) {
-      return `<span class="model-fallback">模型</span>`;
+  private updateStreamingPointText(pointEl: HTMLElement, point: SummaryPoint, depth: number): void {
+    if (depth >= 1) {
+      const wrap = pointEl.querySelector<HTMLElement>(":scope > .summary-child-jump");
+      const jumpText = wrap?.querySelector<HTMLElement>(".summary-child-jump-text"), jumpBtn = wrap?.querySelector<HTMLElement>(".summary-child-jump-button");
+      const tl = this.resolveSummaryPointTimeline(point.text), src = tl?.sourceText ?? point.text;
+      if (jumpText) jumpText.textContent = src;
+      let ts = wrap?.querySelector<HTMLElement>(".summary-child-timestamp");
+      if (tl) { if (!ts) { ts = document.createElement("span"); ts.className = "summary-child-timestamp"; jumpBtn?.before(ts); } ts.textContent = `[${tl.label}]`; }
+      else ts?.remove();
+      if (jumpBtn) {
+        jumpBtn.dataset.sourceJump = src;
+        if (tl) { jumpBtn.dataset.sourceJumpStart = String(tl.start); jumpBtn.setAttribute("aria-label", `跳到 ${tl.label}`); }
+        else { delete jumpBtn.dataset.sourceJumpStart; jumpBtn.setAttribute("aria-label", "跳到来源"); }
+      }
+      return;
+    }
+    for (let i = 0; i < pointEl.children.length; i += 1) {
+      const c = pointEl.children[i]; if (c instanceof HTMLElement && c.tagName === "SPAN" && !c.classList.contains("node")) { c.textContent = point.text; return; }
+    }
+  }
+
+  private createElementFromHtml(html: string): HTMLElement {
+    if (!sharedTemplate || sharedTemplate.ownerDocument !== document) sharedTemplate = document.createElement("template");
+    setTrustedInnerHTML(sharedTemplate, html.trim());
+    return sharedTemplate.content.firstElementChild as HTMLElement;
+  }
+
+  async mount(): Promise<boolean> {
+    if (this.st.mounted) return false;
+    this.st.mounted = true;
+    Object.assign(this.element.style, { position: "fixed", zIndex: "2147483647", top: "18px", right: "18px" });
+    this.element.style.setProperty("visibility", "visible", "important");
+    return true;
+  }
+
+  async open(autoSummarize?: boolean, options: PanelOpenOptions = {}): Promise<void> {
+    const trace = this.caches.genPromise ? undefined : this.fullChain.start();
+    try { await this.fullChain.timeStage("mount", () => this.mount()); }
+    catch (error) { this.fullChain.finish("error", false, { stage: "mount", error }); throw error; }
+
+    this.clearTimer("panelClose");
+    const existingPanel = this.q(".panel");
+    if (existingPanel) stopPanelAnimation(existingPanel);
+    const openSessionId = ++this.st.closeSessionId, wasConnected = this.element.isConnected;
+    this.element.removeAttribute("data-closing");
+    this.st.panelClosed = false;
+    const shouldAnimateOpen = options.animate !== false && this.element.getAttribute("data-open") !== "true" && !prefersReducedMotion();
+    if (!this.geometry.userResizedPanelHeight) this.element.style.height = "calc(100vh - 40px)";
+    this.element.style.setProperty("visibility", "visible", "important");
+    this.element.setAttribute("data-open", "true");
+    this.panelView = "content"; this.activeView = "summary"; this.resetSourceDerivedState();
+    if (this.caches.genPromise) { this.render(); this.syncLiquidControls(); if (this.st.summaryRefreshing) this.syncSummaryRefreshingUi(); this.applyOpenPresentation(shouldAnimateOpen, options); return; }
+
+    try { await this.loadPanelBootstrapWithTrace(); }
+    catch (error) { this.fullChain.finish("error", false, { stage: this.fullChain.stageFailed("settings") ? "settings" : "cache", error }); throw error; }
+
+    // INV-SM-06: Abort if closed or detached while awaiting bootstrap.
+    if (this.st.closeSessionId !== openSessionId || this.element.getAttribute("data-open") !== "true" || this.element.getAttribute("data-closing") === "true" || (wasConnected && !this.element.isConnected)) {
+      if (trace) this.fullChain.clear(trace);
+      this.liquidGlass?.dispose();
+      return;
     }
 
-    const { providers, currentProvider, currentConfig, currentModels } = context;
-    const providerName = providerLabel(currentProvider, providers);
-    const currentModel = currentConfig?.selectedModel ?? "";
-    const currentLabel = currentModels.find((model) => model.id === currentModel)?.label || currentModel;
-    if (currentModels.length === 0) {
-      return `<span class="model-fallback">${escapeHtml(currentModel || "选择模型")}</span>`;
+    const shouldAuto = autoSummarize ?? (this.settings?.autoSummarize ?? true);
+    if (this.cache?.summary) {
+      this.status = "ready"; this.fullChain.setSourceKind(this.cache.source.sourceKind); this.fullChain.finish("cache-hit", true);
+      this.render(); this.syncLiquidControls(); this.applyOpenPresentation(shouldAnimateOpen, options);
+      if (shouldAuto && shouldRevalidateBilibiliFallbackCache(this.cache)) void this.revalidateBilibiliFallbackCache();
+      return;
     }
-
-    return `
-      <details class="model-select-wrap model-menu">
-        <summary class="model-trigger" aria-label="切换模型">
-          <span class="model-current"><span class="model-current-text">${escapeHtml(currentLabel)}</span></span>
-          <span class="model-chevron">${renderLucideIcon("chevron-down")}</span>
-        </summary>
-        <div class="liquid-menu" role="listbox" aria-label="切换模型">
-          ${currentModels
-            .map((model) => {
-              const selected = model.id === currentModel;
-              const value = `${currentProvider}:${model.id}`;
-              // 网页端只有一个可选项，模型名与它同义，拼成「服务商 · 模型」只是把同一句话说两遍，
-              // 还会把菜单挤成三行；自定义服务商才需要 model 来区分候选。
-              const optionLabel = currentProvider === DEEPSEEK_WEB_PROVIDER_ID
-                ? providerName
-                : `${providerName} · ${model.label || model.id}`;
-              return `<button class="liquid-option ${selected ? "active" : ""}" data-action="model-option" data-value="${escapeAttribute(value)}" type="button" role="option" ${selected ? 'aria-selected="true"' : ""}><span class="liquid-option-label">${escapeHtml(optionLabel)}</span>${renderActiveIndicator(selected)}</button>`;
-            })
-            .join("")}
-        </div>
-      </details>
-    `;
+    if (shouldAuto) { void this.generateSummary({ yieldBeforeExtract: true }); this.syncLiquidControls(); this.applyOpenPresentation(shouldAnimateOpen, options); return; }
+    if (trace) this.fullChain.clear(trace);
+    this.render(); this.syncLiquidControls(); this.applyOpenPresentation(shouldAnimateOpen, options);
   }
 
-  private renderThinkingLevelSelect(): string {
-    const context = this.resolveHeaderModelContext();
-    if (!context?.currentConfig) return "";
-    const modelId = context.currentConfig.selectedModel;
-    if (!modelId) return "";
-    const currentModel = context.currentModels.find((model) => model.id === modelId);
-    const options = thinkingOptionsForModel(context.currentProvider, modelId, currentModel?.thinkingLevels);
-    if (options.length === 0) return "";
-    const selectedValue = this.resolveThinkingLevel(context.currentProvider, modelId, options);
-    const selectedOption = options.find((option) => option.value === selectedValue) ?? options[0];
-    if (!selectedOption) return "";
+  private applyOpenPresentation(shouldAnimateOpen: boolean, options: PanelOpenOptions): void {
+    const panel = this.q(".panel");
+    if (!panel) return;
+    if (shouldAnimateOpen || options.animate !== false) animatePanelOpen(panel, !shouldAnimateOpen);
+    else { panel.style.opacity = "1"; panel.style.transform = "none"; }
+  }
 
-    const isWebProvider = context.currentProvider === DEEPSEEK_WEB_PROVIDER_ID;
+  isOpen(): boolean { return this.element.isConnected && this.element.getAttribute("data-open") === "true" && this.element.getAttribute("data-closing") !== "true"; }
+  toggle(autoSummarize?: boolean): Promise<void> { return this.isOpen() ? (this.close(), Promise.resolve()) : this.open(autoSummarize, { animate: false }); }
 
-    if (isWebProvider && options.length === 2) {
-      const isOn = selectedValue !== options[0]?.value;
-      return `
-      <div class="thinking-toggle${isOn ? " thinking-toggle-on" : ""}" data-action="thinking-toggle" role="switch" aria-checked="${isOn}" aria-label="切换思考等级" tabindex="0">
-        <span class="thinking-icon">${renderLucideIcon("sparkles")}</span>
-        <span class="thinking-track">
-          <span class="thinking-thumb"></span>
-        </span>
-        <span class="thinking-current">${escapeHtml(selectedOption.label)}</span>
-      </div>`;
+  private syncLiquidControls(): void {
+    if (!this.isOpen()) { this.liquidGlass?.dispose(); return; }
+    const hasTargetControls = this.panelView === "settings" || Boolean(this.q('.thinking-toggle[data-action="thinking-toggle"]'));
+    if (!hasTargetControls) {
+      if (this.liquidGlass?.isMounted()) this.liquidGlass.syncControls();
+      return;
     }
-
-    return `
-      <details class="thinking-menu">
-        <summary class="thinking-trigger" data-action="thinking-trigger">
-          <span class="thinking-icon">${renderLucideIcon("sparkles")}</span>
-          <span class="thinking-current">${escapeHtml(selectedOption.label)}</span>
-          <span class="thinking-chevron">${renderLucideIcon("chevron-down")}</span>
-        </summary>
-        <div class="liquid-menu">
-          ${options.map((option) => `
-            <button class="liquid-option${option.value === selectedValue ? " active" : ""}" data-action="thinking-option" data-value="${escapeAttribute(option.value)}">
-              <span class="liquid-option-label">${escapeHtml(option.label)}</span>
-              ${option.value === selectedValue ? `<span class="liquid-option-active-indicator">${renderActiveIndicator(true)}</span>` : ""}
-            </button>`).join("")}
-        </div>
-      </details>`;
-  }
-
-  private resolveThinkingLevel(providerId: ProviderId, modelId: string, options: ThinkingOption[]): ModelThinkingLevel {
-    const key = modelThinkingKey(providerId, modelId);
-    const saved = this.settings?.modelThinkingLevels?.[key];
-    if (saved && options.some((option) => option.value === saved)) return saved;
-    return defaultThinkingLevelForModel(modelId, options);
-  }
-
-  private renderError(): string {
-    return `
-      <div class="error-box">
-        <strong>没能生成摘要</strong>
-        <p>${escapeHtml(this.error)}</p>
-        <div class="error-actions">
-          <button data-action="generate" type="button">重试</button>
-          <button class="error-secondary" data-action="settings" type="button">去设置</button>
-          ${this.hasDiagnosticPackage() ? `<button class="error-secondary" data-action="open-diagnostic-modal" type="button">诊断信息</button>` : ""}
-        </div>
-      </div>
-    `;
-  }
-
-  /**
-   * 首次运行：还没选服务商时，正文区只留一张引导卡，不再叠「失败 + 空态」两张卡。
-   * 两条路都通向能用的状态：已登录 DeepSeek 的人零配置即可用，其余人填服务地址。
-   */
-  private renderSetup(): string {
-    return `
-      <div class="setup-card">
-        <h2 class="setup-title">先选一个模型服务</h2>
-        <p class="setup-desc">摘要会把这一页的内容交给模型处理，模型服务决定用哪个模型。</p>
-        <div class="setup-actions">
-          <button class="setup-action setup-action-primary" data-action="setup-deepseek-web" type="button">
-            <span class="setup-action-label">用 DeepSeek</span>
-            <span class="setup-action-meta">浏览器已登录 DeepSeek 就能直接用，不用另外填密钥</span>
-          </button>
-          <button class="setup-action" data-action="setup-custom-provider" type="button">
-            <span class="setup-action-label">用其它服务商</span>
-            <span class="setup-action-meta">需要填服务地址和 API Key</span>
-          </button>
-        </div>
-      </div>
-    `;
-  }
-
-  private hasConfiguredProvider(): boolean {
-    const providerId = this.settings?.defaultProvider ?? "";
-    if (!providerId) return false;
-    if (providerId === DEEPSEEK_WEB_PROVIDER_ID) return true;
-    return Boolean(this.providers?.[providerId]);
-  }
-
-  private hasDiagnosticPackage(): boolean {
-    const source = this.cache?.source;
-    return Boolean(
-      this.fullChain.lastDiagnostic ||
-      this.cache?.summaryMeta?.timing ||
-      (source && sourceDiagnosticsNeedAttention(source.extractionDiagnostics, source.sourceKind))
-    );
-  }
-
-  private resolveModelSelectProviderId(providers: ProviderSettings): ProviderId {
-    if (providers[this.settings?.defaultProvider ?? ""]) return this.settings?.defaultProvider ?? "";
-    if (this.settings?.defaultProvider === DEEPSEEK_WEB_PROVIDER_ID) return DEEPSEEK_WEB_PROVIDER_ID;
-    return "";
-  }
-
-
-  private renderSettingsPanel(): string {
-    if (!this.settings || !this.providers) return "";
-    const providers = sanitizePanelProviders(this.providers);
-    const defaultProvider = this.settings.defaultProvider;
-    const providerEntries = Object.entries(providers).filter(([providerId]) =>
-      providerId !== DEEPSEEK_WEB_PROVIDER_ID
-    );
-    const activeProviderEntries = defaultProvider
-      && defaultProvider !== DEEPSEEK_WEB_PROVIDER_ID
-      && providers[defaultProvider]
-      ? [[defaultProvider, providers[defaultProvider]] as [ProviderId, ProviderSettings[ProviderId]]]
-      : [];
-
-    return `
-      <section class="panel-settings${this.settingsEntering ? " entering" : ""}${this.settingsExiting ? " exiting" : ""}" aria-label="设置">
-        <div class="settings-head" data-drag-handle>
-          <button class="settings-back" data-action="close-panel-settings" type="button">${renderLucideIcon("chevron-down")}返回</button>
-          <button class="settings-save ${this.settingsSaveFeedback ? "success" : ""}" data-action="save-panel-settings" type="button">${this.settingsSaveFeedback ? "已保存" : "保存"}</button>
-        </div>
-        <section class="settings-group">
-          <h2>通用</h2>
-          <div class="settings-card">
-            <div class="settings-row">
-              <span>外观</span>
-              ${renderSettingsSelect("themeMode", this.settings.themeMode, [
-                { value: "auto", label: "自动" },
-                { value: "light", label: "浅色" },
-                { value: "dark", label: "深色" }
-              ])}
-            </div>
-            ${renderPanelSwitch("autoSummarize", "打开时自动生成", this.settings.autoSummarize ?? true)}
-          </div>
-        </section>
-
-        <section class="settings-group settings-group-provider">
-          <h2>AI 服务</h2>
-          <div class="settings-card">
-            <div class="settings-row">
-              <span>默认服务商</span>
-              ${renderSettingsSelect("defaultProvider", this.settings.defaultProvider, [
-                { value: DEEPSEEK_WEB_PROVIDER_ID, label: DEEPSEEK_WEB_PROVIDER_LABEL },
-                ...providerEntries.map(([providerId, config]) => ({
-                  value: providerId,
-                  label: config.name || providerId
-                })),
-                { value: "__add_custom_provider__", label: "添加服务商" }
-              ], undefined, "settings-provider-control")}
-            </div>
-          </div>
-          ${defaultProvider === DEEPSEEK_WEB_PROVIDER_ID ? this.renderWebProvidersSettingsGroup() : ""}
-          <div class="custom-provider-list">
-            ${activeProviderEntries.map(([providerId, config]) => this.renderCustomProviderGroup(providerId, config)).join("")}
-          </div>
-        </section>
-
-        <section class="settings-group">
-          <h2>摘要</h2>
-          <div class="settings-card">
-            <div class="settings-row">
-              <span>摘要详细程度</span>
-              ${renderSettingsSelect("summaryOutputCompressionMode", this.settings.summaryOutputCompressionMode ?? "off", [
-                { value: "off", label: "完整" },
-                { value: "lite", label: "标准" },
-                { value: "full", label: "精简" },
-                { value: "ultra", label: "极简" }
-              ])}
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-group">
-          <h2>字幕</h2>
-          <div class="settings-card">
-            <div class="settings-row">
-              <span>翻译为</span>
-              ${renderSettingsSelect("subtitleTranslationTarget", this.settings.subtitleTranslationTarget ?? "zh-Hans", [
-                { value: "zh-Hans", label: "简体中文" },
-                { value: "en", label: "英语" }
-              ])}
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-group settings-group-shortcut">
-          <h2>快捷键</h2>
-          <div class="settings-card">
-            <div class="settings-row shortcut-row">
-              <span>快捷键</span>
-              <div class="shortcut-controls">
-                <input class="shortcut-display" readonly data-panel-command-shortcut="_execute_action" value="${escapeAttribute(this.commandShortcuts["_execute_action"] || "未设置")}" aria-label="快捷键" />
-                <button class="icon-mini shortcut-link" data-action="open-extension-shortcuts" type="button" aria-label="打开浏览器快捷键设置">${renderLucideIcon("external-link")}</button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-group">
-          <h2>数据</h2>
-          <div class="settings-card">
-            <label class="settings-row">
-              <span>保留页数</span>
-              <input type="number" min="1" max="500" step="1" data-panel-setting="pageCacheLimit" value="${this.settings.pageCacheLimit ?? 100}" />
-            </label>
-            <div class="settings-row">
-              <span>这一页的摘要</span>
-              <button class="settings-pill-action ${this.settingsDataFeedback === "current-cache" ? "success" : ""}" data-action="clear-current-page-cache" type="button">${this.settingsDataFeedback === "current-cache" ? "已清除" : "清除"}</button>
-            </div>
-            <div class="settings-row">
-              <span>全部摘要与正文</span>
-              <button class="settings-pill-action ${this.settingsDataFeedback === "all-cache" ? "success" : ""}${this.pendingConfirmAction === "clear-summary-cache" ? " confirming" : ""}" data-action="clear-summary-cache" type="button">${this.settingsDataFeedback === "all-cache" ? "已清除" : this.pendingConfirmAction === "clear-summary-cache" ? "确认清除" : "清除"}</button>
-            </div>
-          </div>
-        </section>
-      </section>
-    `;
-  }
-
-  private renderCustomProviderGroup(providerId: ProviderId, config: ProviderSettings[ProviderId]): string {
-    const keyVisible = this.visibleProviderKeys.has(providerId);
-    const openAttribute = this.collapsedProviderGroups.has(providerId) ? "" : " open";
-    const candidateOpenAttribute = this.providerModelMenu.pickerOpenProviderId === providerId ? ' data-provider-model-candidates-open="true"' : "";
-    const visibleModels = panelVisibleModels(config);
-    const modelListHeight = providerModelListHeight(visibleModels.length);
-    return `
-      <details class="custom-provider-group" data-custom-provider="${escapeAttribute(providerId)}"${candidateOpenAttribute}${openAttribute}>
-        <summary class="custom-provider-summary">
-          <span class="custom-provider-title">${escapeHtml(config.name || "服务商")}</span>
-          <span class="custom-provider-actions">
-            <button class="icon-mini" data-action="save-custom-provider" data-provider="${escapeAttribute(providerId)}" type="button" aria-label="保存服务商">${renderLucideIcon("save")}</button>
-            <button class="icon-mini danger" data-action="delete-custom-provider" data-provider="${escapeAttribute(providerId)}" type="button" aria-label="删除服务商">${renderLucideIcon("trash-2")}</button>
-            <span class="custom-provider-chevron">${renderLucideIcon("chevron-down")}</span>
-          </span>
-        </summary>
-        <div class="settings-card custom-provider-card">
-          <label class="settings-row">
-            <span>名称</span>
-            <input data-panel-provider-field="${escapeAttribute(providerId)}.name" value="${escapeAttribute(config.name || "")}" placeholder="例如：DeepSeek" />
-          </label>
-          <label class="settings-row">
-            <span>服务地址</span>
-            <input data-panel-provider-field="${escapeAttribute(providerId)}.baseUrl" value="${escapeAttribute(config.baseUrl ?? "")}" placeholder="https://api.example.com/v1" />
-          </label>
-          <label class="settings-row">
-            <span>API Key</span>
-            <span class="provider-key-control">
-              <input type="${keyVisible ? "text" : "password"}" autocomplete="off" data-panel-provider-field="${escapeAttribute(providerId)}.apiKey" value="${escapeAttribute(config.apiKey)}" placeholder="粘贴服务商提供的 Key" />
-              <button class="icon-mini" data-action="toggle-provider-key" data-provider="${escapeAttribute(providerId)}" type="button" aria-label="${keyVisible ? "隐藏 API Key" : "显示 API Key"}">${renderLucideIcon(keyVisible ? "eye-off" : "eye")}</button>
-            </span>
-          </label>
-          <div class="provider-model-config">
-            <div class="provider-model-head">
-              <span>可用模型</span>
-              ${this.providerModelMenu.renderFetchButton(providerId)}
-              <button class="icon-mini" data-action="add-provider-model" data-provider="${escapeAttribute(providerId)}" type="button" aria-label="添加模型">${renderLucideIcon("plus")}</button>
-            </div>
-            <div class="provider-model-list" style="--provider-model-list-height: ${modelListHeight}px;">
-              ${visibleModels.map((model, index) => this.providerModelMenu.renderModelRow(providerId, model, index)).join("")}
-            </div>
-          </div>
-        </div>
-      </details>
-    `;
-  }
-
-  private renderWebProvidersSettingsGroup(): string {
-    return `
-      <section class="settings-group settings-group-web">
-        <h2>浏览器登录</h2>
-        ${this.renderWebProviderSettingsCard(DEEPSEEK_WEB_PROVIDER_ID, DEEPSEEK_WEB_PROVIDER_LABEL, this.settings?.deepseekWebStatus ?? "unknown", "refresh-deepseek-web", "重新检查登录状态")}
-      </section>
-    `;
-  }
-
-  private renderWebProviderSettingsCard(
-    providerId: ProviderId,
-    label: string,
-    status: Settings["deepseekWebStatus"],
-    refreshAction: string,
-    refreshAriaLabel: string
-  ): string {
-    const defaultModels = DEEPSEEK_WEB_MODELS;
-    const stored = this.providers?.[providerId];
-    const selectedModel = stored?.selectedModel || defaultModels[0]?.id || "";
-    const models = stored?.models ?? defaultModels;
-    return `
-      <div class="settings-card settings-card-${escapeAttribute(providerId)}">
-        <div class="settings-row ${escapeAttribute(providerId)}-status-row">
-          <span>${escapeHtml(label)} · ${webProviderStatusLabel(status)}</span>
-          <button class="icon-mini" data-action="${escapeAttribute(refreshAction)}" type="button" aria-label="${escapeAttribute(refreshAriaLabel)}">${renderLucideIcon("refresh-cw")}</button>
-        </div>
-        <div class="settings-row">
-          <span>模型</span>
-          ${renderSettingsSelect(`providerModel:${providerId}`, selectedModel, models.map((model) => ({
-            value: model.id,
-            label: model.label || model.id
-          })), `data-panel-provider-model="${escapeAttribute(providerId)}"`)}
-        </div>
-      </div>
-    `;
-  }
-
-  private renderActionRail(showSummaryActions = true, showSubtitleActions = false): string {
-    const downloadLabel = showSubtitleActions ? "下载字幕" : "下载摘要";
-    const copyLabel = showSubtitleActions ? "复制字幕" : "复制摘要";
-    let actionIndex = 0;
-    const dockIndexStyle = () => ` style="--dock-action-index: ${actionIndex++};"`;
-    return `
-      <div class="floating-action-dock" aria-label="浮窗操作">
-        ${showSummaryActions ? `
-          <button class="dock-action" data-action="copy-summary" type="button" aria-label="${copyLabel}"${dockIndexStyle()}>
-            ${renderLucideIcon("copy")}
-          </button>
-        ` : ""}
-        ${showSummaryActions || showSubtitleActions ? `
-          <button class="dock-action" data-action="download-summary" type="button" aria-label="${downloadLabel}"${dockIndexStyle()}>
-            ${renderLucideIcon("download")}
-          </button>
-        ` : ""}
-        ${showSubtitleActions ? this.subtitleTransform.renderActions(actionIndex) : ""}
-      </div>
-    `;
-  }
-
-
-
-  private renderDiagnosticModal(): string {
-    const text = this.diagnosticModalText;
-    if (!text) return "";
-    return `
-      <div class="diagnostic-overlay" data-action="close-diagnostic-modal">
-        <div class="diagnostic-modal">
-          <div class="diagnostic-modal-header">
-            <h3>诊断信息</h3>
-            <button class="icon-button" data-action="close-diagnostic-modal" type="button" aria-label="关闭">${renderLucideIcon("x")}</button>
-          </div>
-          <pre class="diagnostic-modal-body">${escapeHtml(text)}</pre>
-          <div class="diagnostic-modal-footer">
-            <button class="icon-button" data-action="copy-diagnostic-modal" type="button">${renderLucideIcon("copy")}复制</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  private buildDiagnosticText(): string {
-    return formatUserVisibleDiagnosticPackage({
-      cache: this.cache,
-      diagnostic: this.fullChain.lastDiagnostic,
-      providerDiagnostics: buildPanelProviderDiagnostics(this.cache?.summaryMeta?.providerId, this.providers, this.settings)
+    const bridge = (this.liquidGlass ??= new LiquidGlassBridge(this.root, this.element));
+    void bridge.sync({
+      theme: this.settings ? resolveTheme(this.settings) : (this.element.getAttribute("data-theme") === "light" ? "light" : "dark"),
+      isOpen: true,
+      hasTargetControls: true
     });
   }
 
-  private async openDiagnosticModal(): Promise<void> {
-    this.diagnosticModalOpen = true;
-    this.diagnosticModalText = this.buildDiagnosticText();
+  close(): void {
+    this.st.panelClosed = true;
+    this.kubaiMotion?.stopAll();
+    this.liquidGlass?.dispose();
+    this.cancelDockMorphAnimations(); this.cancelDockScrollAnimation();
+    this.clearTimer("panelClose", "topAction", "sourceRefresh", "sourceTextEnter", "sourceTextExit", "dockHide");
+    this.st.sourceTextViewEntering = false; this.st.topAction = undefined; this.deepseekProbeGate.reset();
+    const refreshBtn = this.q<HTMLButtonElement>("[data-action='refresh']");
+    refreshBtn?.classList.remove("spinning", "is-busy");
+    refreshBtn?.removeAttribute("aria-busy");
+    this.q(".summary")?.classList.remove("is-refreshing");
+    this.st.overlayEpoch += 1; this.st.sourceRefresh = undefined; this.st.sourceRefreshSessionId += 1;
+    this.syncSourceRefreshButton();
+    this.syncFloatingDockStatus(null);
+    detachAllFloatingMenuListeners(this.root); this.providerModelMenu.invalidatePendingRequests();
+    this.closeCascadeSubmenu(true); this.closeClearAllPopconfirm({ immediate: true, restoreFocus: false }); this.closeDiagnosticModal({ immediate: true, restoreFocus: false });
+
+    const sessionId = ++this.st.closeSessionId;
+    this.element.removeAttribute("data-opening");
+    this.trackedVideo?.removeEventListener("timeupdate", this.handleVideoTimeUpdate); this.trackedVideo = undefined;
+    const panel = this.q(".panel");
+    if (this.element.getAttribute("data-open") !== "true" || !panel) {
+      this.element.removeAttribute("data-open"); this.element.removeAttribute("data-closing");
+      if (panel) stopPanelAnimation(panel);
+      return;
+    }
+    this.element.setAttribute("data-closing", "true");
+    animatePanelClose(panel, () => {
+      if (sessionId !== this.st.closeSessionId) return;
+      this.element.removeAttribute("data-open"); this.element.removeAttribute("data-closing");
+    }, prefersReducedMotion());
+  }
+
+  private async loadPanelBootstrapWithTrace(): Promise<void> {
+    const t0 = Date.now();
+    try {
+      const res = await getPanelBootstrap(location.href, location.hostname);
+      if (isPanelBootstrapResponse(res)) {
+        this.settings = res.settings; this.providers = res.providers;
+        this.applyRestoredPanelState(res.panelState, false); await this.applyLoadedCache(res.cache);
+        const ms = elapsedMs(t0);
+        this.fullChain.recordStage("settings", { ok: true, durationMs: ms });
+        this.fullChain.recordStage("cache", { ok: true, durationMs: ms, hit: Boolean(this.cache?.summary) });
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof Error && error.message.includes("YM_GET_PANEL_BOOTSTRAP"))) { this.fullChain.recordStage("settings", { ok: false, durationMs: elapsedMs(t0) }); throw error; }
+    }
+    await this.fullChain.timeStage("settings", async () => {
+      const [settings, providers] = await Promise.all([getSettings(), getProviders(), this.restorePanelState()]);
+      this.settings = settings; this.providers = providers;
+    });
+    await this.fullChain.timeStage("cache", async () => { await this.applyLoadedCache((await getPageCache(location.href)).cache); }, () => ({ hit: Boolean(this.cache?.summary) }));
+  }
+
+  private async restorePanelState(): Promise<void> { this.applyRestoredPanelState((await getPanelState(location.hostname)).state, true); }
+
+  private applyRestoredPanelState(state: PanelState | undefined, useMeasured = false): void {
+    if (!state || typeof state.left !== "number" || typeof state.top !== "number") return;
+    const w = (useMeasured ? this.element.offsetWidth : parseFloat(this.element.style.width)) || 400;
+    const h = (useMeasured ? this.element.offsetHeight : parseFloat(this.element.style.height)) || 600;
+    const hb = resolveDragBounds(window.innerWidth, w), vb = resolveDragBounds(window.innerHeight, h);
+    this.element.style.left = `${clamp(state.left, hb.min, hb.max)}px`; this.element.style.top = `${clamp(state.top, vb.min, vb.max)}px`; this.element.style.right = "auto";
+  }
+
+  private async refreshCommandShortcutsInSettings(): Promise<void> {
+    if (this.panelView !== "settings") return;
+    try { const res = await getCommandShortcuts(); this.commandShortcuts = res.shortcuts && typeof res.shortcuts === "object" ? res.shortcuts : {}; } catch { this.commandShortcuts = {}; }
+    if (this.panelView !== "settings") return;
+    const input = this.q<HTMLInputElement>(`[data-panel-command-shortcut='${SUMMARY_SHORTCUT_COMMAND}']`);
+    if (input) input.value = this.commandShortcuts[SUMMARY_SHORTCUT_COMMAND] || "未设置"; else this.renderSettingsInPlace();
+  }
+
+  private async applyLoadedCache(incoming: PageCache | undefined): Promise<void> {
+    const raw = incoming?.source.sourceKind === "bilibili-official-summary" ? undefined : incoming;
+    const stored = raw?.summary ? { ...raw, summary: mergeSummaryWithMeaningfulFallback(raw.summary) } : raw;
+    const stale = Boolean(stored?.summary && !hasMeaningfulSummary(stored.summary));
+    if (stale) await clearPageCache(location.href);
+    const cache = stale && stored ? { source: stored.source } : stored;
+    if (cache?.source.url !== this.cache?.source.url) this.resetSourceDerivedState();
+    this.cache = cache;
+  }
+
+  private runExclusiveSummary(task: () => Promise<void>): Promise<void> {
+    if (this.caches.genPromise) return this.caches.genPromise;
+    const p = task().finally(() => { if (this.caches.genPromise === p) this.caches.genPromise = undefined; });
+    this.caches.genPromise = p;
+    return p;
+  }
+
+  private revalidateBilibiliFallbackCache(): Promise<void> {
+    return this.runExclusiveSummary(async () => {
+      const prev = this.cache; if (!prev?.summary) return;
+      const trace = this.fullChain.ensure();
+      let source: SourcePayload;
+      try { source = await this.extractCurrentSourceWithTrace(); }
+      catch (error) { this.fullChain.finish("error", false, { stage: "extraction", error }); this.render(); console.warn("[YouMind] bilibili fallback cache revalidation failed", error instanceof Error ? error.message : String(error)); return; }
+      if (source.sourceKind !== "bilibili-transcript") {
+        if (source.sourceKind === "fallback") { this.cache = { ...prev, source: { ...prev.source, warning: source.warning, extractionDiagnostics: source.extractionDiagnostics } }; this.status = "ready"; }
+        this.fullChain.clear(trace); this.render(); return;
+      }
+      try { await this.generateSummaryForSource(source); }
+      catch (error) {
+        this.resetSummaryStreamState(); this.cache = prev; this.status = "ready"; this.error = "";
+        this.fullChain.finish("error", false, { stage: "summary", error });
+        if (!this.isSourceTextVisible()) this.render();
+        console.warn("[YouMind] bilibili transcript cache upgrade failed", error instanceof Error ? error.message : String(error));
+      }
+    });
+  }
+
+  private async extractCurrentSourceWithTrace(): Promise<SourcePayload> {
+    this.fullChain.ensure(); const t0 = Date.now();
+    try {
+      const source = await extractCurrentSource();
+      this.fullChain.setSourceKind(source.sourceKind);
+      this.fullChain.recordStage("extraction", { ok: true, durationMs: elapsedMs(t0), route: fullChainSourceRoute(source) });
+      return source;
+    } catch (error) { this.fullChain.recordStage("extraction", { ok: false, durationMs: elapsedMs(t0), route: "unknown" }); throw error; }
+  }
+
+  private generateSummary(options: { yieldBeforeExtract?: boolean } = {}): Promise<void> {
+    return this.runExclusiveSummary(async () => {
+      const sid = this.st.streamSessionId;
+      try {
+        this.status = "extracting"; this.error = ""; this.panelView = "content"; this.activeView = "summary";
+        this.resetSourceDerivedState(); this.cache = undefined; this.render();
+        if (options.yieldBeforeExtract) {
+          await new Promise<void>((r) => typeof requestAnimationFrame === "function" && document.visibilityState !== "hidden" ? requestAnimationFrame(() => window.setTimeout(r, 0)) : window.setTimeout(r, 0));
+          if (sid !== this.st.streamSessionId) return;
+        }
+        const source = await this.extractCurrentSourceWithTrace();
+        if (sid !== this.st.streamSessionId) return;
+        await this.generateSummaryForSource(source);
+      } catch (error) {
+        if (sid !== this.st.streamSessionId) return;
+        this.resetSummaryStreamState(); this.status = "error"; this.error = error instanceof Error ? error.message : String(error);
+        this.fullChain.finish("error", false, { stage: this.fullChain.resolveErrorStage(), error });
+        if (!this.isSourceTextVisible()) this.render();
+      }
+    });
+  }
+
+  private async generateSummaryForSource(source: SourcePayload, options: GenerateSummaryForSourceOptions = {}): Promise<void> {
+    const sid = this.st.streamSessionId, preserve = Boolean(options.preserveExistingSummary && this.cache?.summary);
+    const wasPendingLoading = !preserve && this.status === "extracting" && this.canRenderSummaryPreview() && !isTranscriptSource(source.sourceKind) && !source.warning && Boolean(this.q(".summary.summary-stream-pending"));
+    this.resetSourceDerivedState({ preserveSourceTextView: preserve });
+    this.cache = preserve && this.cache ? { ...this.cache, source } : { source };
+    this.status = "generating";
+    this.summaryStream.reset(); this.summaryRequestId = createPanelRequestId("summary"); this.isStreaming = true;
+    if (preserve) {
+      this.startSummaryRefreshing();
+    } else {
+      this.clearSummaryRefreshing();
+      const pageRow = wasPendingLoading ? this.q(".page-row") : null;
+      if (pageRow && this.panelView === "content" && !this.sourceTextViewOpen) pageRow.replaceWith(this.createElementFromHtml(this.renderPageTitleRow(source)));
+      else this.render();
+    }
+
+    const trace = this.fullChain.ensure(); trace.sourceKind = source.sourceKind;
+    if (!trace.stages.extraction) this.fullChain.recordStage("extraction", { ok: true, durationMs: 0, route: fullChainSourceRoute(source) });
+    const t0 = Date.now();
+    let nextCache: PageCache;
+    try {
+      const res = await generateSummary(source, this.summaryRequestId, trace.traceId, options.cachePolicy);
+      if (sid !== this.st.streamSessionId) return;
+      const rawCache: PageCache = !res.cache ? { source, summary: res.summary, summaryMeta: res.meta }
+        : res.cache.source?.sourceMarkdown === undefined && source.sourceMarkdown !== undefined && res.cache.source?.text === source.text
+          ? { ...res.cache, source: { ...res.cache.source, sourceMarkdown: source.sourceMarkdown } } : res.cache;
+      if (rawCache.summary) {
+        const merged = this.summaryStream.mergeFinal(rawCache.summary);
+        if (!hasMeaningfulSummary(merged)) throw new Error("模型返回的摘要 JSON 无法解析：模型仅返回占位摘要");
+        nextCache = { ...rawCache, summary: merged };
+      } else nextCache = rawCache;
+      const tm = res.meta?.timing;
+      this.fullChain.recordStage("summary", {
+        ok: true, durationMs: elapsedMs(t0),
+        ...(tm?.providerFirstChunkMs !== undefined ? { providerFirstChunkMs: tm.providerFirstChunkMs } : {}),
+        ...(tm?.providerDurationMs !== undefined ? { providerDurationMs: tm.providerDurationMs } : {}),
+        ...(tm?.parseDurationMs !== undefined ? { parseDurationMs: tm.parseDurationMs } : {})
+      });
+    } catch (error) { this.fullChain.recordStage("summary", { ok: false, durationMs: elapsedMs(t0) }); throw error; }
+
+    this.resetSummaryStreamState(); this.cache = nextCache; this.status = "ready";
+    const rt0 = Date.now();
+    const inPlace = Boolean(
+      nextCache.summary && this.canRenderSummaryPreview() &&
+      ((this.updateVisibleSummaryContent(nextCache.summary) && (this.q(".summary-tree-loading")?.remove(), true)) || this.replaceVisibleSummaryInPlace(nextCache.summary))
+    );
+    if (inPlace) this.ensureSummaryActionRailInPlace();
+    this.fullChain.recordStage("render", { ok: true, durationMs: elapsedMs(rt0) }); this.fullChain.finish("generated", true);
+    if (inPlace) { this.updateSourceChromeInPlace(); return; }
+    if ((this.panelView === "content" && this.activeView !== "summary") || this.isSourceTextVisible()) return;
     this.render();
   }
 
-  private closeDiagnosticModal(): void {
-    this.diagnosticModalOpen = false;
-    this.diagnosticModalText = "";
+  private regenerateSummaryWithoutClearing(): Promise<void> {
+    return this.runExclusiveSummary(async () => {
+      const sid = this.st.streamSessionId;
+      const summaryScrollTop = this.canRenderSummaryPreview() ? (this.q(".summary")?.scrollTop ?? this.lastSummaryScrollTop) : this.lastSummaryScrollTop;
+      const chromeHidden = this.st.summaryChromeHidden, prevCache = this.cache;
+      this.sourceTextViewOpen = false;
+      try {
+        this.error = ""; this.panelView = "content"; this.activeView = "summary";
+        this.resetSourceDerivedState(); this.resetSummaryStreamState();
+        const ps = prevCache?.source;
+        const reusable = ps && ps.text.trim() && ps.sourceKind !== "fallback" && !ps.extractionDiagnostics?.lowConfidence && normalizeCacheUrl(ps.url) === normalizeCacheUrl(location.href) ? ps : undefined;
+        const preserveExistingSummary = Boolean(prevCache?.summary);
+        this.status = "extracting";
+        if (preserveExistingSummary) {
+          if (this.q(".content-view-summary > .summary")) this.startSummaryRefreshing();
+          else { this.st.summaryRefreshing = true; this.renderContentPreservingScroll(summaryScrollTop); }
+        } else {
+          this.renderContentPreservingScroll(summaryScrollTop);
+        }
+        const source = reusable ?? await this.extractCurrentSourceWithTrace();
+        if (sid !== this.st.streamSessionId) return;
+        await this.generateSummaryForSource(source, { preserveExistingSummary });
+        const scroller = this.q(".summary");
+        const keepChromeHidden = Boolean(chromeHidden && scroller && scroller.scrollTop > 0 && (scroller.scrollHeight === 0 || scroller.scrollHeight - scroller.clientHeight > CHROME_COLLAPSE_HEIGHT));
+        this.setSummaryChromeHidden(keepChromeHidden);
+      } catch (error) {
+        if (sid !== this.st.streamSessionId) return;
+        this.resetSummaryStreamState(); this.fullChain.finish("error", false, { stage: this.fullChain.resolveErrorStage(), error });
+        if (prevCache?.summary) { this.cache = prevCache; this.status = "ready"; this.error = ""; }
+        else { this.status = "error"; this.error = error instanceof Error ? error.message : String(error); }
+        if (!this.isSourceTextVisible()) this.renderContentPreservingScroll(summaryScrollTop);
+      }
+    });
+  }
+
+  private refreshSource(): Promise<void> {
+    const existing = this.caches.work.get("refresh-source");
+    if (existing) return existing;
+    if (this.st.sourceRefresh === "loading") return Promise.resolve();
+    const prevWork = this.caches.genPromise;
+    const sid = this.st.sourceRefreshSessionId;
+    const streamSid = this.st.streamSessionId;
+    this.clearTimer("sourceRefresh");
+    this.st.sourceRefresh = "loading";
+    this.syncSourceRefreshButton();
+    const job = (async () => {
+      if (prevWork) { try { await prevWork; } catch { /* ignore */ } }
+      if (sid !== this.st.sourceRefreshSessionId) return;
+      const scrollTop = this.q(".summary, .subtitle-view, .source-text-view")?.scrollTop ?? 0;
+      try {
+        const prevCache = this.cache, prev = prevCache?.source, source = await extractCurrentSource({ stabilize: true });
+        if (sid !== this.st.sourceRefreshSessionId) return;
+        if (prev?.sourceKind !== source.sourceKind || JSON.stringify(prev?.segments ?? []) !== JSON.stringify(source.segments ?? []) || (prev?.sourceMarkdown ?? prev?.text ?? "").trim() !== (source.sourceMarkdown ?? source.text ?? "").trim()) this.resetSourceDerivedState();
+        if (prevCache?.summary && prev && !isSameSummarySource(prev, source)) {
+          this.resetSourceDerivedState();
+          try {
+            await this.generateSummaryForSource(source);
+          } catch (error) {
+            if (streamSid === this.st.streamSessionId) {
+              this.resetSummaryStreamState();
+              this.status = "error";
+              this.error = error instanceof Error ? error.message : String(error);
+              this.fullChain.finish("error", false, { stage: this.fullChain.resolveErrorStage(), error });
+              if (sid === this.st.sourceRefreshSessionId) this.st.sourceRefresh = "failure";
+              if (!this.isSourceTextVisible()) this.render();
+              else this.syncSourceRefreshButton();
+            }
+            return;
+          }
+          if (sid !== this.st.sourceRefreshSessionId) return;
+          this.st.sourceRefresh = "success"; this.syncSourceRefreshButton(); return;
+        }
+        this.cache = { ...(prevCache ?? {}), source }; this.status = this.cache.summary ? "ready" : this.status; this.st.sourceRefresh = "success";
+        if (!this.updateSourceChromeInPlace()) this.renderContentPreservingScroll(scrollTop);
+        this.syncSourceRefreshButton();
+      } catch { if (sid === this.st.sourceRefreshSessionId) { this.st.sourceRefresh = "failure"; this.syncSourceRefreshButton(); } }
+      finally {
+        if (sid === this.st.sourceRefreshSessionId) {
+          this.setTimer("sourceRefresh", 900, () => {
+            if (sid !== this.st.sourceRefreshSessionId) return;
+            this.st.sourceRefresh = undefined;
+            this.syncSourceRefreshButton();
+          });
+        }
+      }
+    })();
+    this.caches.work.set("refresh-source", job); this.caches.genPromise = job;
+    return job.finally(() => { if (this.caches.work.get("refresh-source") === job) this.caches.work.delete("refresh-source"); if (this.caches.genPromise === job) this.caches.genPromise = undefined; });
+  }
+
+  private updateSourceChromeInPlace(): boolean {
+    const source = this.cache?.source;
+    if (!source || this.panelView !== "content" || !this.q(".panel")) return false;
+    const isSourceView = this.isSourceTextVisible() && Boolean(this.q(".source-text-view"));
+    const summary = this.q(".summary");
+    if (!isSourceView && (!summary || summary.classList.contains("subtitle-view"))) return false;
+    const titleEl = this.q(".page-title-text"), metaRow = this.q(".page-meta-row");
+    if (titleEl) titleEl.textContent = source.title || document.title || "当前页面";
+    if (metaRow) setTrustedInnerHTML(metaRow, renderPageMetaRow(source.authorName));
+    if (isSourceView) {
+      const countEl = this.q(".source-text-count");
+      if (countEl) countEl.textContent = formatCharacterCount(source.text.length);
+    }
+    return true;
+  }
+
+  private syncSourceRefreshButton(): void {
+    const btn = this.q<HTMLButtonElement>("[data-action='refresh-source']");
+    const state = this.st.sourceRefresh;
+    if (btn) {
+      btn.className = `dock-action${state ? ` source-refresh-${state}` : ""}`;
+      const loading = state === "loading";
+      btn.disabled = loading;
+      if (loading) btn.setAttribute("aria-busy", "true");
+      else btn.removeAttribute("aria-busy");
+      setTrustedInnerHTML(btn, renderStatusIcon(state));
+    }
+    this.syncFloatingDockStatus();
+  }
+
+  private syncProbeButton(): void {
+    const btn = this.q<HTMLButtonElement>("[data-action='refresh-deepseek-web']");
+    if (!btn) return;
+    btn.classList.remove("loading", "success", "failure");
+    if (this.st.probeFeedback) btn.classList.add(this.st.probeFeedback);
+    setTrustedInnerHTML(btn, renderStatusIcon(this.st.probeFeedback));
+  }
+
+  private render(): void {
+    this.element.setAttribute("data-theme", this.settings ? resolveTheme(this.settings) : "dark");
+    this.element.toggleAttribute("data-collapsed", false);
+    this.sub.items = undefined; this.sub.activeEl = undefined;
+
+    const panelContent = this.panelView === "settings"
+      ? `${this.renderSettingsPanel()}${this.providerModelMenu.renderCandidates()}`
+      : `<header class="topbar" data-drag-handle><div class="brand">${this.renderModelSelect()}</div><div class="thinking-slot">${this.renderThinkingLevelSelect()}</div><div class="top-actions"><button class="icon-button" data-action="settings" aria-label="设置">${renderKubaiIcon("settings")}</button><button class="icon-button${this.st.topAction === "refresh" ? " spinning" : ""}${this.st.summaryRefreshing ? " is-busy" : ""}" data-action="refresh" aria-label="重新生成摘要"${this.st.summaryRefreshing ? ' aria-busy="true"' : ""}>${renderKubaiIcon("rotate-cw")}</button><button class="icon-button" data-action="close" aria-label="关闭">${renderKubaiIcon("x")}</button></div></header>${this.renderBody(this.cache?.summary)}`;
+    const panelHtml = `<section class="panel${this.diag.open ? " has-modal" : ""}" role="dialog" aria-label="摘意面板">${panelContent}</section>${this.diag.open ? this.renderDiagnosticModal() : ""}`;
+    const existingStyle = this.root.querySelector("style");
+    const candidateFocus = this.panelView === "settings" ? this.providerModelMenu.captureCandidateFocus() : undefined;
+
+    if (existingStyle) {
+      const existingPanel = this.q(".panel");
+      if (existingPanel) {
+        detachAllFloatingMenuListeners(this.root); this.providerModelMenu.detachListeners(); this.detachPopconfirmListeners(); this.closeCascadeSubmenu(true);
+        existingPanel.classList.toggle("has-modal", this.diag.open); existingPanel.inert = this.diag.open;
+        if (this.diag.open) existingPanel.setAttribute("aria-hidden", "true"); else existingPanel.removeAttribute("aria-hidden");
+        this.kubaiMotion?.stopAll();
+        this.cancelDockMorphAnimations(); this.cancelDockScrollAnimation();
+        setTrustedInnerHTML(existingPanel, panelContent);
+        const overlay = this.q(".diagnostic-overlay");
+        if (this.diag.open && this.diag.text) {
+          if (!overlay || overlay.classList.contains("closing")) { overlay?.remove(); existingPanel.after(this.createElementFromHtml(this.renderDiagnosticModal())); }
+        } else if (overlay && !overlay.classList.contains("closing")) overlay.remove();
+      } else (this.root.querySelector("style[data-ym-liquid-glass-style]") ?? existingStyle).after(this.createElementFromHtml(panelHtml));
+    } else {
+      setTrustedInnerHTML(this.root, `<style>${panelCss}</style>${panelHtml}`);
+      if (this.st.mounted && !this.st.toasterMounted) { mountToaster(this.root); this.st.toasterMounted = true; }
+    }
+
+    applyNoTranslate(this.element);
+    for (let i = 0; i < this.root.children.length; i += 1) { const c = this.root.children[i]; if (c.tagName !== "STYLE" && c.tagName !== "LINK") applyNoTranslate(c as HTMLElement); }
+    this.bindEmptyCoverFallback(); this.bindEvents(); this.st.settingsEntering = false;
+    if (this.panelView === "content") {
+      const scroller = this.q(".summary, .subtitle-view, .source-text-view");
+      if (scroller) scroller.scrollTop = 0;
+      if (this.sourceTextViewOpen) this.lastSourceTextScrollTop = 0;
+      else this.lastSummaryScrollTop = 0;
+      this.setSummaryChromeHidden(false);
+      this.clearTimer("dockHide");
+      this.q(".panel")?.classList.remove("dock-hidden");
+      if (scroller) {
+        this.updateScrollFadeState(scroller);
+        if (scroller.classList.contains("source-text-view")) {
+          this.q(".source-text-view-header")?.classList.toggle("scrolled", scroller.scrollTop > 1);
+        }
+      }
+      this.syncTabsIndicator(this.st.contentViewEntering);
+    } else {
+      const sp = this.q(".panel-settings"); if (sp) { syncSegmentedControlIndicator(sp); this.syncSettingsHeadScroll(sp); }
+      this.providerModelMenu.syncRenderedCandidates(candidateFocus);
+    }
+    this.syncToastBottomOffset();
+    this.syncLiquidControls();
+    if (this.st.contentViewEntering) {
+      const view = this.q(".content-view.entering");
+      const clear = () => { this.st.contentViewEntering = false; this.st.tabNavDir = undefined; view?.classList.remove("entering", "entering-from-right", "entering-from-left"); view?.removeAttribute("data-nav-dir"); };
+      if (view) requestAnimationFrame(() => requestAnimationFrame(clear)); else clear();
+    }
+  }
+
+  private renderSettingsInPlace(scrollTop = this.q(".panel-settings")?.scrollTop ?? 0): void {
+    if (this.st.settingsExiting) return;
     this.render();
+    const el = this.panelView === "settings" ? this.q(".panel-settings") : null;
+    if (el) el.scrollTop = scrollTop;
+    this.syncLiquidControls();
+  }
+
+  private renderContentPreservingScroll(scrollTop = this.q(".summary, .subtitle-view, .source-text-view")?.scrollTop ?? 0): void {
+    const chromeHidden = this.st.summaryChromeHidden;
+    this.render();
+    if (this.panelView !== "content") return;
+    const scroller = this.q(".summary, .subtitle-view, .source-text-view");
+    if (!scroller) return;
+    const canHideChrome = Boolean(chromeHidden && scrollTop > 0 && (scroller.scrollHeight === 0 || scroller.scrollHeight - scroller.clientHeight > CHROME_COLLAPSE_HEIGHT));
+    this.setSummaryChromeHidden(canHideChrome);
+    scroller.scrollTop = scrollTop;
+    if (scroller.classList.contains("subtitle-view")) { this.lastSubtitleScrollTop = scrollTop; this.sub.lastManualScrollAt = Date.now(); }
+    else if (scroller.classList.contains("source-text-view")) {
+      this.lastSourceTextScrollTop = scrollTop;
+      this.q(".source-text-view-header")?.classList.toggle("scrolled", scrollTop > 1);
+    }
+    else this.lastSummaryScrollTop = scrollTop;
+    this.updateScrollFadeState(scroller);
+  }
+
+  private renderPageTitleRow(source: SourcePayload | undefined): string {
+    const title = source?.title || document.title || "当前页面", visual = source ? (source.authorAvatar || source.favicon) : undefined;
+    const action = !source ? "" : this.sourceTextViewOpen ? "close-source-text-view" : "show-source-text", label = this.sourceTextViewOpen ? "返回摘要" : "查看正文";
+    const titleHtml = action ? `<button class="page-title-text" data-action="${action}" type="button" aria-label="${label}">${escapeHtml(title)}</button>` : `<span class="page-title-text">${escapeHtml(title)}</span>`;
+    return `<div class="page-row${this.sourceTextViewOpen ? " is-source-open" : ""}${action ? " is-clickable" : ""}"${action ? ` data-action="${action}"` : ""}><div class="page-title">${visual ? `<img src="${escapeAttribute(visual)}" alt="" />` : `<span class="leaf" aria-hidden="true">${renderKubaiIcon("globe", { size: 15, motion: false })}</span>`}<span class="page-title-copy">${titleHtml}${renderPageMetaRow(source?.authorName)}</span></div>${action ? `<button class="page-source-hint" data-action="${action}" type="button">${label}</button>` : ""}</div>`;
+  }
+
+  private renderBody(summary: PageCache["summary"]): string {
+    const cache = this.cache, pageRow = this.renderPageTitleRow(cache?.source);
+    if (this.sourceTextViewOpen && cache?.source) {
+      const mdRaw = (cache.source.sourceMarkdown ?? cache.source.text ?? "").trim();
+      const sourceStatusText = this.st.sourceRefresh === "loading" ? this.getSourceRefreshStatusText() : undefined;
+      return `<main class="panel-body">${pageRow}<div class="source-text-view-wrapper${this.st.sourceTextViewEntering ? " entering" : ""}"><div class="source-text-view-header"><h2>正文 <span class="source-text-count">${formatCharacterCount(cache.source.text.length)}</span></h2></div><div class="source-text-view"><div class="md-body">${renderMarkdownCached(mdRaw)}</div></div></div></main>${this.renderSourceTextActionRail(cache.source, sourceStatusText)}`;
+    }
+    const preserve = Boolean(this.st.summaryRefreshing && summary), showLoading = !preserve && (this.status === "extracting" || this.status === "generating");
+    const showSubTab = Boolean(cache?.source && isTranscriptSource(cache.source.sourceKind)), view: ContentView = showSubTab && this.activeView === "subtitle" ? "subtitle" : "summary";
+    const showSumAct = view === "summary" && Boolean(summary && (!this.isStreaming || preserve)), showSubAct = Boolean(view === "subtitle" && cache?.source.segments?.length);
+    const dirCls = this.st.contentViewEntering && this.st.tabNavDir ? (this.st.tabNavDir === "forward" ? " entering-from-right" : " entering-from-left") : "";
+    const viewCls = `content-view content-view-${view}${this.st.contentViewEntering ? " entering" : ""}${dirCls}`;
+    const navAttr = this.st.contentViewEntering && this.st.tabNavDir ? ` data-nav-dir="${this.st.tabNavDir}"` : "";
+    const configured = Boolean(this.settings?.defaultProvider) && (this.settings?.defaultProvider === DEEPSEEK_WEB_PROVIDER_ID || Boolean(this.providers?.[this.settings?.defaultProvider ?? ""]));
+    const hasErr = this.status === "error" && view === "summary" && configured;
+    const summaryStatusText = view === "summary" && preserve && !hasErr && Boolean(summary) ? this.getSummaryRefreshStatusText() : undefined;
+    const inner = view === "subtitle"
+      ? this.subtitleTransform.renderView(this.findActiveSubtitleIndex(document.querySelector("video")?.currentTime ?? -1), cache?.source.text)
+      : hasErr && !summary ? this.renderError() : showLoading ? this.renderStreamPreview() : summary ? this.renderSummary(summary.overview, summary.sections) : configured ? this.renderEmpty()
+      : `<div class="setup-card"><div class="setup-badge" aria-hidden="true">${renderKubaiIcon("sparkles", { motion: false })}</div><h2 class="setup-title">先选一个模型服务</h2><p class="setup-desc">摘要会把这一页的内容交给模型处理，模型服务决定用哪个模型。</p><div class="setup-actions"><button class="setup-action setup-action-primary" data-action="setup-deepseek-web" type="button"><span class="setup-action-label">用 DeepSeek</span><span class="setup-action-meta">浏览器已登录 DeepSeek 就能直接用，不用另外填密钥</span></button><button class="setup-action" data-action="setup-custom-provider" type="button"><span class="setup-action-label">用其它服务商</span><span class="setup-action-meta">需要填服务地址和 API Key</span></button></div></div>`;
+    return `${pageRow}${cache?.source.warning ? `<div class="warning-slot open" data-collapsible="true"><div class="warning-line">${escapeHtml(cache.source.warning)}</div></div>` : ""}<nav class="tabs" aria-label="内容视图"><button class="tab ${view === "summary" ? "active" : ""}" data-action="view-summary" type="button">${renderSummaryStarIcon()}摘要</button>${showSubTab ? `<button class="tab ${view === "subtitle" ? "active" : ""}" data-action="view-subtitle" type="button">${renderKubaiIcon("subtitles")}字幕</button><span class="tabs-indicator" aria-hidden="true"></span>` : ""}</nav>${hasErr && summary ? this.renderError() : ""}<div class="${viewCls}"${navAttr}>${inner}</div>${showSumAct || showSubAct ? this.renderActionRail(showSumAct, showSubAct, summaryStatusText) : ""}`;
+  }
+
+  private resolveWebProviderConfig(providerId: ProviderId): ProviderSettings[ProviderId] | undefined {
+    return providerId === DEEPSEEK_WEB_PROVIDER_ID ? createDeepSeekWebProviderConfig(this.providers?.[DEEPSEEK_WEB_PROVIDER_ID]?.selectedModel ?? DEEPSEEK_WEB_MODELS[0]?.id ?? "", this.settings?.deepseekWebModels) : undefined;
+  }
+
+  private resolveHeaderModelContext() {
+    if (!this.settings || !this.providers) return undefined;
+    const providers = sanitizePanelProviders(this.providers), def = this.settings.defaultProvider ?? "";
+    const currentProvider: ProviderId = providers[def] ? def : def === DEEPSEEK_WEB_PROVIDER_ID ? DEEPSEEK_WEB_PROVIDER_ID : "";
+    const currentConfig = this.resolveWebProviderConfig(currentProvider) ?? providers[currentProvider];
+    const currentModels = currentConfig ? panelVisibleModels(currentConfig).filter((m) => m.id.trim()) : [];
+    return { providers, currentProvider, currentConfig, currentModels };
+  }
+
+  private resolveAvailableModelProviders(providers: ProviderSettings): Array<{ id: ProviderId; name: string; selectedModel: string; models: ModelInfo[] }> {
+    const out: Array<{ id: ProviderId; name: string; selectedModel: string; models: ModelInfo[] }> = [];
+    if (this.settings?.defaultProvider === DEEPSEEK_WEB_PROVIDER_ID || this.providers?.[DEEPSEEK_WEB_PROVIDER_ID] || this.settings?.deepseekWebStatus === "available") {
+      const wc = this.resolveWebProviderConfig(DEEPSEEK_WEB_PROVIDER_ID), wm = wc ? panelVisibleModels(wc).filter((m) => m.id.trim()) : [];
+      if (wm.length) out.push({ id: DEEPSEEK_WEB_PROVIDER_ID, name: DEEPSEEK_WEB_PROVIDER_LABEL, selectedModel: wc?.selectedModel ?? wm[0]?.id ?? "", models: wm });
+    }
+    for (const [id, cfg] of Object.entries(providers)) {
+      if (!cfg || id === DEEPSEEK_WEB_PROVIDER_ID) continue;
+      const models = panelVisibleModels(cfg).filter((m) => m.id.trim());
+      if (models.length) out.push({ id, name: providerLabel(id, providers), selectedModel: cfg.selectedModel, models });
+    }
+    return out;
+  }
+
+  private renderModelSelect(): string {
+    const ctx = this.resolveHeaderModelContext();
+    if (!ctx) return `<span class="model-fallback">模型</span>`;
+    const { providers, currentProvider, currentConfig, currentModels } = ctx;
+    const providerName = providerLabel(currentProvider, providers), curModel = currentConfig?.selectedModel ?? "";
+    const curLabel = currentModels.find((m) => m.id === curModel)?.label || curModel;
+    if (!currentModels.length) return `<span class="model-fallback">${escapeHtml(curModel || "选择模型")}</span>`;
+
+    const trigger = `<summary class="model-trigger" aria-label="切换模型"><span class="model-current"><span class="model-current-text">${escapeHtml(curLabel)}</span></span><span class="model-chevron">${renderKubaiIcon("chevron-down")}</span></summary>`;
+    const avail = this.resolveAvailableModelProviders(providers);
+    if (avail.length >= 2) {
+      const rows = avail.map((p, i) => {
+        const exp = this.cascade.providerId === p.id;
+        return `<button class="liquid-option cascade-parent-row${p.id === currentProvider ? " active" : ""}${exp ? " is-expanded" : ""}" style="--opt-i: ${i};" data-action="cascade-provider" data-cascade-provider="${escapeAttribute(p.id)}" type="button" role="menuitem" aria-haspopup="listbox" aria-expanded="${exp}"><span class="liquid-option-label">${escapeHtml(p.name)}</span><span class="liquid-option-meta">${p.models.length}</span><span class="cascade-chevron" aria-hidden="true">${renderKubaiIcon("chevron-right")}</span></button>`;
+      }).join("");
+      return `<details class="model-select-wrap model-menu model-menu-cascade">${trigger}<div class="liquid-menu model-cascade-root" role="menu" aria-label="选择服务商">${rows}</div></details>`;
+    }
+    const labels = formatModelDisplayLabels(currentModels.map((m) => m.label || m.id)), isWeb = currentProvider === DEEPSEEK_WEB_PROVIDER_ID;
+    const opts = currentModels.map((m, i) => {
+      const raw = m.label || m.id;
+      return renderModelOptionHtml(`${currentProvider}:${m.id}`, isWeb ? providerName : `${providerName} · ${labels.get(raw) ?? raw}`, isWeb ? providerName : `${providerName} · ${raw}`, m.id === curModel, i);
+    }).join("");
+    return `<details class="model-select-wrap model-menu">${trigger}<div class="liquid-menu" role="listbox" aria-label="切换模型">${opts}</div></details>`;
+  }
+
+  private resolveThinkingContext(): { providerId: ProviderId; modelId: string; options: ThinkingOption[]; selectedValue: ModelThinkingLevel; selectedOption: ThinkingOption } | undefined {
+    const ctx = this.resolveHeaderModelContext(), modelId = ctx?.currentConfig?.selectedModel;
+    if (!ctx || !modelId) return undefined;
+    const options = thinkingOptionsForModel(ctx.currentProvider, modelId, ctx.currentModels.find((m) => m.id === modelId)?.thinkingLevels);
+    if (!options.length) return undefined;
+    const saved = this.settings?.modelThinkingLevels?.[`${ctx.currentProvider}:${modelId}`];
+    const selectedValue = saved && options.some((o) => o.value === saved) ? saved : defaultThinkingLevelForModel(modelId, options);
+    const selectedOption = options.find((o) => o.value === selectedValue) ?? options[0];
+    return selectedOption ? { providerId: ctx.currentProvider, modelId, options, selectedValue, selectedOption } : undefined;
+  }
+
+  private renderThinkingLevelSelect(): string {
+    const tc = this.resolveThinkingContext();
+    if (!tc) return "";
+    if (tc.providerId === DEEPSEEK_WEB_PROVIDER_ID && tc.options.length === 2) {
+      const isOn = tc.selectedValue !== tc.options[0]?.value;
+      return `<div class="thinking-toggle${isOn ? " thinking-toggle-on" : ""}" data-action="thinking-toggle" role="switch" aria-checked="${isOn}" aria-label="切换思考等级" tabindex="0"><span class="thinking-icon">${renderKubaiIcon("sparkles")}</span><span class="thinking-track"><span class="thinking-thumb"></span></span><span class="thinking-current">${escapeHtml(tc.selectedOption.label)}</span></div>`;
+    }
+    const items = tc.options.map((o, i) => {
+      const active = o.value === tc.selectedValue;
+      return `<button class="liquid-option${active ? " active" : ""}" style="--opt-i: ${i};" data-action="thinking-option" data-value="${escapeAttribute(o.value)}" type="button" role="option" ${active ? 'aria-selected="true"' : ""}><span class="liquid-option-label">${escapeHtml(o.label)}</span>${active ? renderActiveIndicator(true) : ""}</button>`;
+    }).join("");
+    return `<details class="thinking-menu"><summary class="thinking-trigger" data-action="thinking-trigger"><span class="thinking-icon">${renderKubaiIcon("sparkles")}</span><span class="thinking-current">${escapeHtml(tc.selectedOption.label)}</span><span class="thinking-chevron">${renderKubaiIcon("chevron-down")}</span></summary><div class="liquid-menu" role="listbox" aria-label="思考等级">${items}</div></details>`;
+  }
+
+  private renderError(): string {
+    const src = this.cache?.source, hasDiag = Boolean(this.fullChain.lastDiagnostic || this.cache?.summaryMeta?.timing || (src && sourceDiagnosticsNeedAttention(src.extractionDiagnostics, src.sourceKind)));
+    return `<div class="error-box"><div class="error-head"><span class="error-badge" aria-hidden="true">${renderKubaiIcon("circle-alert", { motion: false })}</span><strong>没能生成摘要</strong></div><p>${escapeHtml(this.error)}</p><div class="error-actions"><button data-action="generate" type="button">重试</button><button class="error-secondary" data-action="settings" type="button">去设置</button>${hasDiag ? `<button class="error-ghost" data-action="open-diagnostic-modal" type="button">诊断信息</button>` : ""}</div></div>`;
+  }
+
+  private renderSettingsPanel(): string {
+    if (!this.settings || !this.providers) return "";
+    const providers = sanitizePanelProviders(this.providers), def = this.settings.defaultProvider;
+    const customEntries = Object.entries(providers).filter(([id]) => id !== DEEPSEEK_WEB_PROVIDER_ID);
+    const activeEntries = def && def !== DEEPSEEK_WEB_PROVIDER_ID && providers[def] ? [[def, providers[def]] as const] : [];
+    const group = (title: string, body: string, cls = "", after = "") => `<section class="settings-group${cls ? ` ${cls}` : ""}"><h2>${title}</h2><div class="settings-card">${body}</div>${after}</section>`;
+    const webSection = def === DEEPSEEK_WEB_PROVIDER_ID ? this.renderWebProvidersSettingsGroup() : "";
+    return `<section class="panel-settings${this.st.settingsEntering ? " entering" : ""}${this.st.settingsExiting ? " exiting" : ""}" aria-label="设置"><div class="settings-head" data-drag-handle><span class="settings-head-blur" aria-hidden="true"></span><button class="settings-back" data-action="close-panel-settings" type="button">${renderKubaiIcon("chevron-left")}返回</button><span class="settings-sync-status${this.st.settingsSaveFeedback ? " visible" : ""}" role="status" aria-live="polite" data-settings-sync-status>${renderKubaiIcon("check", { motion: false })}<span>已保存</span></span></div>${
+      group("通用", `<div class="settings-row"><span>外观</span>${renderSegmentedControl({ name: "themeMode", ariaLabel: "外观", value: this.settings.themeMode, options: [{ value: "auto", label: "自动" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }] })}</div>${renderPanelSwitch("autoSummarize", "打开时自动生成", this.settings.autoSummarize ?? true)}`)
+    }${
+      group("AI 服务", `<div class="settings-row"><span>默认服务商</span>${renderSettingsSelect("defaultProvider", def, [{ value: DEEPSEEK_WEB_PROVIDER_ID, label: DEEPSEEK_WEB_PROVIDER_LABEL }, ...customEntries.map(([id, c]) => ({ value: id, label: c.name || id })), { value: "__add_custom_provider__", label: "添加服务商", isAction: true, icon: "plus" }], undefined, "settings-provider-control")}</div>`, "settings-group-provider", `${webSection}<div class="custom-provider-list">${activeEntries.map(([id, c]) => this.renderCustomProviderGroup(id, c)).join("")}</div>`)
+    }${
+      group("摘要", `<div class="settings-row stacked"><span>摘要详细程度</span>${renderSegmentedControl({ name: "summaryOutputCompressionMode", ariaLabel: "摘要详细程度", value: this.settings.summaryOutputCompressionMode ?? "off", options: [{ value: "off", label: "完整" }, { value: "lite", label: "标准" }, { value: "full", label: "精简" }, { value: "ultra", label: "极简" }] })}</div>`)
+    }${
+      group("字幕", `<div class="settings-row"><span>翻译为</span>${renderSegmentedControl({ name: "subtitleTranslationTarget", ariaLabel: "翻译为", value: this.settings.subtitleTranslationTarget ?? "zh-Hans", options: [{ value: "zh-Hans", label: "简体中文" }, { value: "en", label: "英语" }] })}</div>`)
+    }${
+      group("快捷键", `<div class="settings-row shortcut-row"><span>快捷键</span><div class="shortcut-controls"><input class="shortcut-display" readonly data-panel-command-shortcut="${SUMMARY_SHORTCUT_COMMAND}" value="${escapeAttribute(this.commandShortcuts[SUMMARY_SHORTCUT_COMMAND] || "未设置")}" aria-label="快捷键" /><button class="icon-mini shortcut-link" data-action="open-extension-shortcuts" type="button" aria-label="打开浏览器快捷键设置">${renderKubaiIcon("external-link")}</button></div></div>`, "settings-group-shortcut")
+    }${
+      group("数据", `<label class="settings-row"><span>保留页数</span><input type="number" min="1" max="500" step="1" data-panel-setting="pageCacheLimit" value="${this.settings.pageCacheLimit ?? 100}" /></label><div class="settings-row"><span>这一页的摘要</span><button class="settings-pill-action ${this.st.settingsDataFeedback === "current-cache" ? "success" : ""}" data-action="clear-current-page-cache" type="button">${this.st.settingsDataFeedback === "current-cache" ? "已清除" : "清除"}</button></div><div class="settings-row"><span>全部摘要与正文</span><span class="panel-popconfirm-anchor"><button class="settings-pill-action${this.st.settingsDataFeedback === "all-cache" ? " success" : ""}${this.st.popconfirmOpen ? " confirming" : ""}" data-action="clear-summary-cache" type="button" aria-haspopup="dialog" aria-expanded="${this.st.popconfirmOpen}">${this.st.settingsDataFeedback === "all-cache" ? "已清除" : "清除"}</button>${this.st.popconfirmOpen ? CLEAR_ALL_POPCONFIRM_HTML : ""}</span></div>`)
+    }</section>`;
+  }
+
+  private renderCustomProviderGroup(providerId: ProviderId, config: ProviderSettings[ProviderId]): string {
+    const keyVis = this.caches.visibleKeys.has(providerId), idAttr = escapeAttribute(providerId);
+    const openAttr = this.caches.collapsedGroups.has(providerId) ? "" : " open", candAttr = this.providerModelMenu.pickerOpenProviderId === providerId ? ' data-provider-model-candidates-open="true"' : "";
+    const models = panelVisibleModels(config), listH = models.length > 0 ? providerModelListHeight(models.length) : 38;
+    return `<details class="custom-provider-group" data-custom-provider="${idAttr}"${candAttr}${openAttr}><summary class="custom-provider-summary"><span class="custom-provider-title">${escapeHtml(config.name || "服务商")}</span><span class="custom-provider-actions"><button class="icon-mini danger" data-action="delete-custom-provider" data-provider="${idAttr}" type="button" aria-label="删除服务商">${renderKubaiIcon("trash")}</button><span class="custom-provider-chevron">${renderKubaiIcon("chevron-down")}</span></span></summary><div class="settings-card custom-provider-card"><label class="settings-row"><span>名称</span><input data-panel-provider-field="${idAttr}.name" value="${escapeAttribute(config.name || "")}" placeholder="例如：DeepSeek" /></label><label class="settings-row"><span>服务地址</span><input data-panel-provider-field="${idAttr}.baseUrl" value="${escapeAttribute(config.baseUrl ?? "")}" placeholder="https://api.example.com/v1" /></label><label class="settings-row"><span>API Key</span><span class="provider-key-control"><input type="${keyVis ? "text" : "password"}" autocomplete="off" data-panel-provider-field="${idAttr}.apiKey" value="${escapeAttribute(config.apiKey)}" placeholder="粘贴服务商提供的 Key" /><button class="icon-mini" data-action="toggle-provider-key" data-provider="${idAttr}" type="button" aria-label="${keyVis ? "隐藏 API Key" : "显示 API Key"}">${renderKubaiIcon(keyVis ? "eye-off" : "eye")}</button></span></label><div class="provider-model-config"><div class="provider-model-head"><span>可用模型</span>${this.providerModelMenu.renderFetchButton(providerId)}<button class="icon-mini" data-action="add-provider-model" data-provider="${idAttr}" type="button" aria-label="添加模型">${renderKubaiIcon("plus")}</button></div><div class="provider-model-list" style="--provider-model-list-height: ${listH}px;">${this.providerModelMenu.renderModelListContent(providerId, models)}</div></div></div></details>`;
+  }
+
+  private renderWebProvidersSettingsGroup(): string {
+    const pid = DEEPSEEK_WEB_PROVIDER_ID, stored = this.providers?.[pid], models = stored?.models ?? DEEPSEEK_WEB_MODELS;
+    const selected = stored?.selectedModel || DEEPSEEK_WEB_MODELS[0]?.id || "", labels = formatModelDisplayLabels(models.map((m) => m.label || m.id));
+    const opts = models.map((m) => { const raw = m.label || m.id; return { value: m.id, label: labels.get(raw) ?? raw, ariaLabel: raw }; });
+    const statusText = this.settings?.deepseekWebStatus === "available" ? "状态：已连接" : this.settings?.deepseekWebStatus === "unavailable" ? "状态：不可用" : "状态：未检测";
+    return `<section class="settings-group settings-group-web"><h2>浏览器登录</h2><div class="settings-card settings-card-${pid}"><div class="settings-row ${pid}-status-row"><span>${escapeHtml(DEEPSEEK_WEB_PROVIDER_LABEL)} · ${statusText}</span><button class="icon-mini${this.st.probeFeedback ? ` ${this.st.probeFeedback}` : ""}" data-action="refresh-deepseek-web" type="button" aria-label="重新检查登录状态">${renderStatusIcon(this.st.probeFeedback)}</button></div><div class="settings-row"><span>模型</span>${renderSettingsSelect(`providerModel:${pid}`, selected, opts, `data-panel-provider-model="${pid}"`)}</div></div></section>`;
+  }
+
+  private renderFloatingActionDock(actionsHtml: string, statusText?: string): string {
+    const expanded = Boolean(statusText);
+    const statusHtml = expanded
+      ? `<span class="dock-status-track"><span class="dock-status-wing" role="status" aria-live="polite">${renderDockStatusRing()}<span class="dock-status-text">${escapeHtml(statusText!)}</span></span><span class="dock-status-divider" aria-hidden="true"></span></span>`
+      : "";
+    return `<div class="floating-action-dock${expanded ? " is-expanded-status" : ""}" aria-label="${expanded ? "浮窗状态与操作" : "浮窗操作"}">${statusHtml}<span class="dock-actions-wing">${actionsHtml}</span></div>`;
+  }
+
+  private renderActionRail(showSummary = true, showSubtitle = false, statusText?: string): string {
+    let idx = 0; const style = () => ` style="--dock-action-index: ${idx++};"`;
+    const actionsHtml = `${showSummary ? `<button class="dock-action" data-action="copy-summary" type="button" aria-label="${showSubtitle ? "复制字幕" : "复制摘要"}"${style()}>${renderKubaiIcon("copy")}</button>` : ""}${showSummary || showSubtitle ? `<button class="dock-action" data-action="download-summary" type="button" aria-label="${showSubtitle ? "下载字幕" : "下载摘要"}"${style()}>${renderKubaiIcon("download")}</button>` : ""}${showSubtitle ? this.subtitleTransform.renderActions(idx) : ""}`;
+    return this.renderFloatingActionDock(actionsHtml, statusText);
+  }
+
+  private renderSourceTextActionRail(source: SourcePayload, statusText?: string): string {
+    const refreshLabel = isTranscriptSource(source.sourceKind) ? "重新读取字幕" : "重新读取正文";
+    let idx = 0; const style = () => ` style="--dock-action-index: ${idx++};"`;
+    const refreshCls = `dock-action${this.st.sourceRefresh ? ` source-refresh-${this.st.sourceRefresh}` : ""}`;
+    const loadingAttrs = this.st.sourceRefresh === "loading" ? ' disabled aria-busy="true"' : "";
+    const actionsHtml = `<button class="${refreshCls}" data-action="refresh-source" type="button" aria-label="${refreshLabel}"${loadingAttrs}${style()}>${renderStatusIcon(this.st.sourceRefresh)}</button><button class="dock-action" data-action="copy-source-text" type="button" aria-label="复制正文"${style()}>${renderKubaiIcon("copy")}</button><button class="dock-action" data-action="download-source-text" type="button" aria-label="下载正文"${style()}>${renderKubaiIcon("download")}</button>`;
+    return this.renderFloatingActionDock(actionsHtml, statusText);
+  }
+
+  private renderDiagnosticModal(): string {
+    return this.diag.text ? `<div class="diagnostic-overlay" data-action="close-diagnostic-modal"><div class="diagnostic-modal" role="dialog" aria-modal="true" aria-labelledby="ym-diagnostic-title"><div class="diagnostic-modal-header"><h3 id="ym-diagnostic-title">诊断信息</h3><button class="icon-button" data-action="close-diagnostic-modal" type="button" aria-label="关闭">${renderKubaiIcon("x")}</button></div><pre class="diagnostic-modal-body">${escapeHtml(this.diag.text)}</pre><div class="diagnostic-modal-footer"><button class="icon-button" data-action="copy-diagnostic-modal" type="button">${renderKubaiIcon("copy")}复制</button></div></div></div>` : "";
+  }
+
+  private async openDiagnosticModal(trigger?: HTMLElement): Promise<void> {
+    this.clearTimer("diagnosticClose");
+    const active = this.root.activeElement;
+    this.diag.returnFocus = trigger instanceof HTMLElement ? trigger : active instanceof HTMLElement ? active : document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    this.diag.epoch += 1; this.diag.open = true;
+    this.diag.text = formatUserVisibleDiagnosticPackage({ cache: this.cache, diagnostic: this.fullChain.lastDiagnostic, providerDiagnostics: buildPanelProviderDiagnostics(this.cache?.summaryMeta?.providerId, this.providers, this.settings) });
+    const panel = this.q(".panel");
+    if (!panel) this.render();
+    else {
+      panel.classList.add("has-modal"); panel.setAttribute("aria-hidden", "true"); panel.inert = true;
+      this.q(".diagnostic-overlay")?.remove();
+      if (this.diag.text) { const ov = this.createElementFromHtml(this.renderDiagnosticModal()); panel.after(ov); applyNoTranslate(ov); }
+    }
+    this.bindDiagnosticModalInteractions();
+    this.q<HTMLButtonElement>(".diagnostic-modal [data-action='close-diagnostic-modal']")?.focus({ preventScroll: true });
+  }
+
+  private closeDiagnosticModal(options: { immediate?: boolean; restoreFocus?: boolean } = {}): void {
+    const overlay = this.q(".diagnostic-overlay"), panel = this.q(".panel");
+    if (!this.diag.open && !overlay && !this.caches.timers.has("diagnosticClose") && !panel?.classList.contains("has-modal") && !panel?.inert) return;
+    this.clearTimer("diagnosticClose"); this.diag.epoch += 1;
+    const ret = this.diag.returnFocus; this.diag.returnFocus = undefined; this.diag.open = false;
+    panel?.classList.remove("has-modal"); panel?.removeAttribute("aria-hidden"); if (panel) panel.inert = false;
+    this.exitAnimated(overlay, "closing", MENU_CLOSE_MS, "diagnosticClose", () => {
+      this.diag.text = ""; overlay?.remove();
+      if (options.restoreFocus !== false && ret && (ret.isConnected || this.root.contains(ret))) ret.focus({ preventScroll: true });
+    }, options.immediate);
+  }
+
+  private bindDiagnosticModalInteractions(): void {
+    const modal = this.q(".diagnostic-modal"), body = modal?.querySelector<HTMLElement>(".diagnostic-modal-body");
+    if (!modal || !body) return;
+    const sync = () => { modal.classList.toggle("body-scrolled-top", body.scrollTop > 1); modal.classList.toggle("body-scrolled-bottom", body.scrollTop + body.clientHeight < body.scrollHeight - 1); };
+    body.addEventListener("scroll", sync, { passive: true }); sync();
   }
 
   private async copyDiagnosticModalText(): Promise<void> {
-    const text = this.diagnosticModalText;
-    if (!text) return;
+    if (!this.diag.text) return;
+    const epoch = this.diag.epoch;
     try {
-      await writeClipboard(text);
-      this.closeDiagnosticModal();
-      this.renderToast("诊断信息已复制", "success");
+      await writeClipboard(this.diag.text);
+      if (!this.diag.open || epoch !== this.diag.epoch) return;
+      this.closeDiagnosticModal(); this.renderToast("诊断信息已复制", "success");
     } catch {
+      if (!this.diag.open || epoch !== this.diag.epoch) return;
+      const btn = this.q<HTMLButtonElement>(".diagnostic-modal [data-action='copy-diagnostic-modal']");
+      if (btn) {
+        window.clearTimeout(Number(btn.dataset.feedbackTimer || 0)); btn.classList.remove("success"); btn.classList.add("failure");
+        setTrustedInnerHTML(btn, `${renderKubaiIcon("x")}复制失败，重试`);
+        btn.dataset.feedbackTimer = String(window.setTimeout(() => { btn.classList.remove("failure"); setTrustedInnerHTML(btn, `${renderKubaiIcon("copy")}复制`); delete btn.dataset.feedbackTimer; }, 1800));
+      }
       this.renderToast("复制失败", "error");
     }
   }
 
-
   private renderEmpty(): string {
-    const meta = this.resolveEmptyCardMeta();
-    const siteIcon = meta.siteIcon
-      ? `<img class="empty-site-icon" src="${escapeAttribute(meta.siteIcon)}" alt="" />`
-      : `<span class="empty-site-dot" aria-hidden="true"></span>`;
-    // 抓不到封面时用固定插画顶替，形状照参考图那张「一张纸压着另一张」
-    const coverPlaceholder = renderEmptyCoverArt();
-    // 占位始终留在 DOM 里且默认隐藏：真封面加载失败时只需摘掉图片，占位立刻接管。
-    // 已确认取不到的封面不再渲染 img，避免每次重渲都闪一次破图。
-    const knownCover = meta.cover ? this.coverFallbackResults.get(meta.cover) : undefined;
-    const coverSrc = knownCover ?? meta.cover;
-    const coverContent = coverSrc && knownCover !== null
-      ? `<img class="empty-cover-img" src="${escapeAttribute(coverSrc)}" alt="" draggable="false" /><span class="empty-cover-fallback" data-cover-fallback hidden>${coverPlaceholder}</span>`
-      : `<span class="empty-cover-fallback" data-cover-fallback>${coverPlaceholder}</span>`;
-    // 元信息拿不到时整条省略，不留占位符：宁缺，不写「未知」
-    const metaRow = meta.charCount ? `<span class="empty-site-meta">${escapeHtml(meta.charCount)}</span>` : "";
-    return `
-      <div class="empty-stack">
-        <div class="empty">
-          <div class="empty-cover">
-            ${coverContent}
-          </div>
-          <div class="empty-info">
-            <div class="empty-site">
-              ${siteIcon}
-              <span class="empty-site-name">${escapeHtml(meta.siteName)}</span>
-              ${metaRow}
-            </div>
-            <p class="empty-title">${escapeHtml(meta.title)}</p>
-          </div>
-          <button data-action="generate" type="button">生成摘要</button>
-        </div>
-      </div>
-    `;
+    const src = this.cache?.source, meta = readPageMeta(document, location.href);
+    const siteName = src?.site?.trim() || meta.site || (location.hostname || "").replace(/^www\./i, "") || "当前页面";
+    const title = (src?.title || document.title || "").trim() || siteName, icon = src?.favicon?.trim() || meta.favicon;
+    const cover = src?.cover?.trim() || meta.cover, count = src?.text ? formatCharacterCount(src.text.length) : undefined;
+    const known = cover ? this.caches.covers.get(cover) : undefined, coverSrc = known ?? cover;
+    const coverHtml = coverSrc && known !== null
+      ? `<img class="empty-cover-img is-loading" src="${escapeAttribute(coverSrc)}" alt="" draggable="false" /><span class="empty-cover-fallback" data-cover-fallback hidden>${renderEmptyCoverArt()}</span>`
+      : `<span class="empty-cover-fallback" data-cover-fallback>${renderEmptyCoverArt()}</span>`;
+    return `<div class="empty-stack"><div class="empty"><div class="empty-cover">${coverHtml}</div><div class="empty-info"><div class="empty-site">${icon ? `<img class="empty-site-icon" src="${escapeAttribute(icon)}" alt="" />` : `<span class="empty-site-dot" aria-hidden="true">${renderKubaiIcon("globe", { size: 12, motion: false })}</span>`}<span class="empty-site-name">${escapeHtml(siteName)}</span>${count ? `<span class="empty-site-meta">${escapeHtml(count)}</span>` : ""}</div><p class="empty-title">${escapeHtml(title)}</p></div><button data-action="generate" type="button">生成摘要</button></div></div>`;
   }
 
-  /* 空态卡只填真实拿得到的东西：站点名、站点图标、页面标题、已有缓存时的字数。
-     没有缓存时连正文都没抽过，所以不为了这张卡去抽取一次正文。 */
-  private resolveEmptyCardMeta(): {
-    title: string;
-    siteName: string;
-    siteIcon?: string;
-    cover?: string;
-    charCount?: string;
-    initial: string;
-  } {
-    const source = this.cache?.source;
-    const pageMeta = readPageMeta(document, location.href);
-    const hostname = (location.hostname || "").replace(/^www\./i, "");
-    const siteName = source?.site?.trim() || pageMeta.site || hostname || "当前页面";
-    const title = (source?.title || document.title || "").trim() || siteName;
-    const siteIcon = source?.favicon?.trim() || pageMeta.favicon;
-    const cover = source?.cover?.trim() || pageMeta.cover;
-    const charCount = source?.text ? formatCharacterCount(source.text.length) : undefined;
-    const initial = Array.from(siteName)[0] ?? "页";
-    return { title, siteName, siteIcon, cover, charCount, initial };
-  }
-
-  /* 直接加载被站点策略拦掉时（error 事件），改从后台取字节转内联地址；
-     仍失败就摘掉图片，让已渲染好的占位接管。同一地址只尝试一次，避免错误循环。 */
   private bindEmptyCoverFallback(): void {
-    const img = this.root.querySelector<HTMLImageElement>(".empty-cover-img");
+    const img = this.q<HTMLImageElement>(".empty-cover-img");
     if (!img) return;
+    const mark = () => { if (img.isConnected) { img.classList.remove("is-loading"); img.classList.add("loaded"); } };
     const url = img.getAttribute("src");
-    // 内联地址不会再失败，不必再挂兜底
+    if (img.complete && img.naturalWidth > 0) mark();
+    else { img.addEventListener("load", mark, { once: true }); if (typeof img.decode === "function") void img.decode().then(mark).catch(() => {}); }
     if (!url || url.startsWith("data:")) return;
-    img.addEventListener(
-      "error",
-      () => {
-        void this.swapCoverToDataUrl(img, url);
-      },
-      { once: true }
-    );
-  }
-
-  private async swapCoverToDataUrl(img: HTMLImageElement, url: string): Promise<void> {
-    if (this.coverFallbackResults.has(url)) {
-      const known = this.coverFallbackResults.get(url);
-      if (known) img.src = known;
-      else this.revealEmptyCoverPlaceholder(img);
-      return;
-    }
-    const dataUrl = await resolveCoverDataUrl(url, fetchSourceBinary);
-    this.coverFallbackResults.set(url, dataUrl ?? null);
-    if (dataUrl) {
-      img.src = dataUrl;
-      return;
-    }
-    this.revealEmptyCoverPlaceholder(img);
-  }
-
-  private revealEmptyCoverPlaceholder(img: HTMLImageElement): void {
-    const fallback = img.parentElement?.querySelector<HTMLElement>("[data-cover-fallback]");
-    img.remove();
-    if (fallback) fallback.hidden = false;
-  }
-
-  private renderSummaryView(summary: PageCache["summary"]): string {
-    if (!summary) return "";
-    return this.renderSummary(summary.overview, summary.sections);
+    img.addEventListener("error", () => void (async () => {
+      const dataUrl = this.caches.covers.has(url) ? this.caches.covers.get(url) : await resolveCoverDataUrl(url, fetchSourceBinary);
+      if (!this.caches.covers.has(url)) this.caches.covers.set(url, dataUrl ?? null);
+      if (dataUrl) { img.src = dataUrl; mark(); }
+      else { const fb = img.parentElement?.querySelector<HTMLElement>("[data-cover-fallback]"); img.remove(); if (fb) fb.hidden = false; }
+    })(), { once: true });
   }
 
   private renderSummary(overview: string, sections: SummarySection[], footer = ""): string {
-    return `
-      <section class="summary">
-        ${this.renderSummaryShell(overview, sections, footer)}
-      </section>
-    `;
+    return `<section class="summary${this.st.summaryRefreshing ? " is-refreshing" : ""}">${this.renderSummaryShell(overview, sections, footer)}</section>`;
   }
-
   private renderSummaryShell(overview: string, sections: SummarySection[], footer = ""): string {
-    return `
-      <div class="summary-shell">
-        <div class="overview">
-          <div class="overview-text">${escapeHtml(stripOverviewLabel(overview))}</div>
-        </div>
-        <div class="tree">
-          ${sections.map((section, index) => this.renderSection(section, index)).join("")}
-        </div>
-        ${footer}
-      </div>
-    `;
+    return `<div class="summary-shell"><div class="overview"><div class="overview-text">${escapeHtml(stripOverviewLabel(overview))}</div></div><div class="tree">${sections.map((s, i) => this.renderSection(s, i)).join("")}</div>${footer}</div>`;
   }
-
   private renderSection(section: SummarySection, index: number): string {
-    return `
-      <section class="tree-section section-${index % 4}" data-stream-section="${index}">
-        <div class="node major"></div>
-        <div class="tree-section-title">
-          <h3>${escapeHtml(section.title)}</h3>
-        </div>
-        <ul>
-          ${section.points.map((point, pointIndex) => this.renderPoint(point, 0, `${index}.${pointIndex}`)).join("")}
-        </ul>
-      </section>
-    `;
+    return `<section class="tree-section section-${index % 4}" data-stream-section="${index}"><div class="node major"></div><div class="tree-section-title"><h3>${escapeHtml(section.title)}</h3></div><ul>${section.points.map((p, pi) => this.renderPoint(p, 0, `${index}.${pi}`)).join("")}</ul></section>`;
   }
 
   private renderPoint(point: SummaryPoint, depth = 0, streamPath?: string): string {
-    const timeline = depth >= 1 ? this.resolveSummaryPointTimeline(point.text) : undefined;
-    const sourceText = timeline?.sourceText ?? point.text;
-    const text = escapeHtml(sourceText);
-    const streamAttribute = streamPath ? ` data-stream-point="${escapeAttribute(streamPath)}"` : "";
-    const timestamp = timeline ? `<span class="summary-child-timestamp">[${escapeHtml(timeline.label)}]</span>` : "";
-    const startAttribute = timeline ? ` data-source-jump-start="${timeline.start}"` : "";
-    const jumpLabel = timeline ? `跳转到 ${timeline.label}` : "跳转到来源";
+    const tl = depth >= 1 ? this.resolveSummaryPointTimeline(point.text) : undefined, src = tl?.sourceText ?? point.text, text = escapeHtml(src);
     const content = depth >= 1
-      ? `<span class="summary-child-jump"><span class="summary-child-jump-text">${text}</span>${timestamp}<button class="summary-child-jump-button" data-source-jump="${escapeAttribute(sourceText)}"${startAttribute} type="button" aria-label="${escapeAttribute(jumpLabel)}">${renderLucideIcon("navigation")}</button></span>`
+      ? `<span class="summary-child-jump"><span class="summary-child-jump-text">${text}</span>${tl ? `<span class="summary-child-timestamp">[${escapeHtml(tl.label)}]</span>` : ""}<button class="summary-child-jump-button" data-source-jump="${escapeAttribute(src)}"${tl ? ` data-source-jump-start="${tl.start}"` : ""} type="button" aria-label="${escapeAttribute(tl ? `跳到 ${tl.label}` : "跳到来源")}">${renderKubaiIcon("navigation")}</button></span>`
       : `<span>${text}</span>`;
-    return `
-      <li${streamAttribute}>
-        <span class="node minor"></span>
-        ${content}
-        ${
-          point.children?.length
-            ? `<ul class="children">${point.children.map((child, childIndex) => this.renderPoint(child, depth + 1, streamPath ? `${streamPath}.${childIndex}` : undefined)).join("")}</ul>`
-            : ""
-        }
-      </li>
-    `;
+    const childrenHtml = point.children?.length ? `<ul class="children">${point.children.map((c, ci) => this.renderPoint(c, depth + 1, streamPath ? `${streamPath}.${ci}` : undefined)).join("")}</ul>` : "";
+    return `<li${streamPath ? ` data-stream-point="${escapeAttribute(streamPath)}"` : ""}><span class="node minor"></span>${content}${childrenHtml}</li>`;
   }
 
   private getTimelineMatcher(): TimelineMatcher | undefined {
     const source = this.cache?.source;
     if (!source?.segments?.length) return undefined;
-    if (this.timelineMatcherSource !== source) {
-      this.timelineMatcher = new TimelineMatcher(source.segments);
-      this.timelineMatcherSource = source;
-    }
-    return this.timelineMatcher;
+    if (this.caches.matcherSource !== source) { this.caches.matcher = new TimelineMatcher(source.segments); this.caches.matcherSource = source; }
+    return this.caches.matcher;
   }
 
   private resolveSummaryPointTimeline(text: string): { sourceText: string; start: number; label: string } | undefined {
     const source = this.cache?.source;
     if (!source || !isTranscriptSource(source.sourceKind)) return undefined;
-    const matcher = this.getTimelineMatcher();
-    if (!matcher) return undefined;
-    const sourceText = stripTrailingSummaryTimestamp(text);
-    const segment = matcher.match(sourceText);
-    if (!segment || !Number.isFinite(segment.start) || segment.start < 0) return undefined;
-    return { sourceText, start: segment.start, label: formatTimestamp(segment.start) };
+    const sourceText = text.replace(/\s*(?:\[(?:\d+:)?\d{1,2}:\d{2}\]|（(?:\d+:)?\d{1,2}:\d{2}）|\((?:\d+:)?\d{1,2}:\d{2}\))\s*$/u, "").trim();
+    const seg = this.getTimelineMatcher()?.match(sourceText);
+    return seg && Number.isFinite(seg.start) && seg.start >= 0 ? { sourceText, start: seg.start, label: formatTimestamp(seg.start) } : undefined;
   }
 
   private renderStreamPreview(): string {
-    const previewSummary = this.summaryStream.previewSummary;
-    if (previewSummary) {
-      return this.renderSummary(previewSummary.overview, previewSummary.sections);
-    }
-
-    const previewDraft = this.summaryStream.previewDraft;
-    if (previewDraft) {
-      return this.renderStreamingSummary(previewDraft);
-    }
-
-    const previewOverview = this.summaryStream.previewOverview;
-    if (previewOverview?.trim()) {
-      return this.renderStreamingOverview(previewOverview);
-    }
-
-    if (this.summarySkeletonExpired) {
-      return this.renderStreamingPending();
-    }
-
-    // Keep the summary scroll area stable while the stream is still incomplete.
-    return `
-      <section class="summary overview-loading-wrap">
-        <div class="overview-loading">
-          <div class="summary-skeleton" role="status" aria-label="正在生成摘要">
-            <div class="summary-skeleton-flow summary-skeleton-surface">
-              <div class="summary-skeleton-overview">
-                <span class="summary-skeleton-line title"></span>
-                <span class="summary-skeleton-line wide"></span>
-                <span class="summary-skeleton-line medium"></span>
-                <span class="summary-skeleton-line compact"></span>
-              </div>
-              <div class="summary-skeleton-outline">
-                <div class="summary-skeleton-section">
-                  <span class="summary-skeleton-section-heading"></span>
-                  <span class="summary-skeleton-row"><span class="summary-skeleton-line wide"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line medium"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line short"></span></span>
-                </div>
-                <div class="summary-skeleton-section">
-                  <span class="summary-skeleton-section-heading"></span>
-                  <span class="summary-skeleton-row"><span class="summary-skeleton-line wide"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line short"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line medium"></span></span>
-                </div>
-                <div class="summary-skeleton-section">
-                  <span class="summary-skeleton-section-heading"></span>
-                  <span class="summary-skeleton-row"><span class="summary-skeleton-line medium"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line wide"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line short"></span></span>
-                  <span class="summary-skeleton-row inset"><span class="summary-skeleton-line medium"></span></span>
-                </div>
-              </div>
-              <div class="summary-skeleton-bottom-fade" aria-hidden="true"></div>
-            </div>
-          </div>
-        </div>
-      </section>
-    `;
+    const { previewSummary, previewDraft, previewOverview, previewChunkProgress } = this.summaryStream;
+    if (previewSummary) return this.renderSummary(previewSummary.overview, previewSummary.sections);
+    if (previewDraft) return this.renderSummary(stripOverviewLabel(previewDraft.overview).trim() || "正在生成…", previewDraft.sections.filter((s) => s.points.length > 0), `<div class="summary-tree-loading">${renderStreamingSparkle()}</div>`);
+    if (previewOverview?.trim()) return `<section class="summary summary-stream-overview"><div class="overview"><div class="overview-text">${escapeHtml(stripOverviewLabel(previewOverview))}</div></div><div class="summary-tree-loading">${renderStreamingSparkle()}</div></section>`;
+    if (previewChunkProgress) return `<section class="summary summary-stream-overview summary-stream-pending" role="status" aria-label="正在生成摘要"><div class="overview"><div class="overview-text">${escapeHtml(formatChunkProgressText(previewChunkProgress))}</div></div><div class="summary-tree-loading">${renderStreamingSparkle()}</div></section>`;
+    return `<section class="summary summary-stream-overview summary-stream-pending" role="status" aria-label="正在生成摘要"><div class="overview"><div class="overview-text">${renderStreamingSparkle()}</div></div></section>`;
   }
-
-  private renderStreamingOverview(overview: string): string {
-    return `
-      <section class="summary summary-stream-overview">
-        <div class="overview">
-          <div class="overview-text">${escapeHtml(stripOverviewLabel(overview))}</div>
-        </div>
-        <div class="summary-tree-loading">${renderStreamingSparkle()}</div>
-      </section>
-    `;
-  }
-
-  private renderStreamingPending(): string {
-    return `
-      <section class="summary summary-stream-overview summary-stream-pending" role="status" aria-label="正在生成摘要">
-        <div class="overview">
-          <div class="overview-text">${renderStreamingSparkle()}</div>
-        </div>
-      </section>
-    `;
-  }
-
-  private streamingOverviewDisplay(overview: string): string {
-    const stripped = stripOverviewLabel(overview);
-    return stripped.trim() || "正在生成概览…";
-  }
-
-  private renderStreamingSummary(summary: SummaryResult): string {
-    return this.renderSummary(
-      this.streamingOverviewDisplay(summary.overview),
-      this.streamableSections(summary.sections),
-      `<div class="summary-tree-loading">${renderStreamingSparkle()}</div>`
-    );
-  }
-
-  private seekToVideo(start: number): void {
-    const video = document.querySelector("video");
-    if (!video) return;
-    try {
-      video.currentTime = start;
-      this.syncActiveSubtitleToVideo({ forceScroll: true });
-    } catch {
-      // Silently fail if currentTime assignment throws
-    }
-  }
-
-  private locateCurrentSubtitle(): void {
-    this.syncActiveSubtitleToVideo({ forceScroll: true });
-    this.flashActionSuccess("locate-subtitle");
-  }
-
-  private jumpToSource(text: string, matchedStart?: number): void {
-    if (!text.trim()) return;
-    const segment = matchedStart === undefined ? this.getTimelineMatcher()?.match(text) : undefined;
-    const start = matchedStart ?? segment?.start;
-    const video = document.querySelector("video");
-    if (start !== undefined && video) {
-      try {
-        video.currentTime = start;
-        this.syncActiveSubtitleToVideo({ forceScroll: true });
-        return;
-      } catch {
-        // Continue to page-text fallback.
-      }
-    }
-    scrollPageTextIntoView(text);
-  }
-
 
   private bindEvents(): void {
-    const closeBtn = this.root.querySelector<HTMLElement>("[data-action='close']");
-    if (closeBtn) attachButtonWithInstantFeedback(closeBtn, () => this.close());
-
-    this.root.querySelectorAll<HTMLElement>("[data-action='refresh']").forEach((button) => {
-      attachButtonWithInstantFeedback(button, () => {
-        this.startTopActionFeedback("refresh", button);
-        void this.regenerateSummaryWithoutClearing();
-      });
-    });
-
-    const generateBtn = this.root.querySelector<HTMLElement>("[data-action='generate']");
-    if (generateBtn) attachButtonWithInstantFeedback(generateBtn, () => void this.generateSummary());
-
-    const copySummaryBtn = this.root.querySelector<HTMLElement>("[data-action='copy-summary']");
-    if (copySummaryBtn) attachButtonWithInstantFeedback(copySummaryBtn, () => void this.copySummary());
-
-    const downloadBtn = this.root.querySelector<HTMLElement>("[data-action='download-summary']");
-    if (downloadBtn) attachButtonWithInstantFeedback(downloadBtn, () => this.downloadSummary());
-
-    const openTranslationBtn = this.root.querySelector<HTMLElement>("[data-action='open-translation-targets']");
-    if (openTranslationBtn) {
-      attachButtonWithInstantFeedback(openTranslationBtn, () => {
-        if (!this.subtitleTransform.translation) return;
-        const scrollTop = this.root.querySelector<HTMLElement>(".subtitle-view")?.scrollTop ?? this.lastSubtitleScrollTop;
-        this.subtitleTransform.reset();
-        this.renderContentPreservingScroll(scrollTop);
-      });
+    const instantBindings: Array<[string, (btn: HTMLElement) => void, boolean?]> = [
+      ["close", () => this.close()],
+      ["refresh", (b) => { this.st.topAction = "refresh"; b.classList.add("spinning"); this.setTimer("topAction", 260, () => { this.st.topAction = undefined; this.q("[data-action='refresh']")?.classList.remove("spinning"); }); void this.regenerateSummaryWithoutClearing(); }, true],
+      ["generate", () => void this.generateSummary()],
+      ["copy-summary", () => void this.exportActiveContent("copy")],
+      ["download-summary", () => void this.exportActiveContent("download")],
+      ["open-translation-targets", () => { if (!this.subtitleTransform.translation) return; const top = this.q(".subtitle-view")?.scrollTop ?? this.lastSubtitleScrollTop; this.subtitleTransform.reset(); this.renderContentPreservingScroll(top); }],
+      ["translate-subtitles", (b) => { if (!b.hasAttribute("disabled")) void this.subtitleTransform.translate(); }, true],
+      ["locate-subtitle", () => { this.syncActiveSubtitleToVideo({ forceScroll: true }); this.flashActionFeedback("locate-subtitle", "success"); }],
+      ["close-panel-settings", () => this.closeSettingsPanel()],
+      ["clear-current-page-cache", () => void (async () => { await clearPageCache(this.cache?.source.url ?? location.href); this.cache = undefined; this.startSettingsFeedback("current-cache"); })()],
+      ["clear-summary-cache", () => this.toggleClearAllPopconfirm()],
+      ["open-extension-shortcuts", () => void openExtensionShortcuts()],
+      ["refresh-deepseek-web", () => void this.probeDeepSeekWebFromSettings(true)]
+    ];
+    for (const [action, fn, multi] of instantBindings) {
+      const sel = `[data-action='${action}']`;
+      if (multi) this.qa(sel).forEach((b) => attachButtonWithInstantFeedback(b, () => fn(b)));
+      else { const b = this.q(sel); if (b) attachButtonWithInstantFeedback(b, () => fn(b)); }
     }
 
-    this.root.querySelectorAll<HTMLElement>("[data-action='translate-subtitles']").forEach((button) => {
-      attachButtonWithInstantFeedback(button, () => {
-        if (button.hasAttribute("disabled")) return;
-        void this.subtitleTransform.translate();
-      });
-    });
-
-    const locateBtn = this.root.querySelector<HTMLElement>("[data-action='locate-subtitle']");
-    if (locateBtn) attachButtonWithInstantFeedback(locateBtn, () => this.locateCurrentSubtitle());
-
-    const closeSettingsBtn = this.root.querySelector<HTMLElement>("[data-action='close-panel-settings']");
-    if (closeSettingsBtn) attachButtonWithInstantFeedback(closeSettingsBtn, () => this.closeSettingsPanel());
-
-    const saveSettingsBtn = this.root.querySelector<HTMLElement>("[data-action='save-panel-settings']");
-    if (saveSettingsBtn) attachButtonWithInstantFeedback(saveSettingsBtn, () => void this.savePanelSettings());
-
-    const clearPageBtn = this.root.querySelector<HTMLElement>("[data-action='clear-current-page-cache']");
-    if (clearPageBtn) attachButtonWithInstantFeedback(clearPageBtn, () => void this.clearCurrentPageCache());
-
-    const clearSummaryBtn = this.root.querySelector<HTMLElement>("[data-action='clear-summary-cache']");
-    if (clearSummaryBtn) attachButtonWithInstantFeedback(clearSummaryBtn, () => void this.clearSummaryCache());
-
-    const shortcutsBtn = this.root.querySelector<HTMLElement>("[data-action='open-extension-shortcuts']");
-    if (shortcutsBtn) attachButtonWithInstantFeedback(shortcutsBtn, () => void this.openExtensionShortcuts());
-
-    const refreshDeepSeekBtn = this.root.querySelector<HTMLElement>("[data-action='refresh-deepseek-web']");
-    if (refreshDeepSeekBtn) attachButtonWithInstantFeedback(refreshDeepSeekBtn, () => void this.probeDeepSeekWebFromSettings(true));
-
-    this.root.querySelector("[data-action='view-summary']")?.addEventListener("click", () => {
-      if (this.activeView === "summary") return;
-      this.rememberActiveContentScroll();
-      this.activeView = "summary";
-      this.contentViewEntering = true;
-      this.render();
-    });
-    this.root.querySelector("[data-action='view-subtitle']")?.addEventListener("click", () => {
-      if (this.activeView === "subtitle") return;
-      this.rememberActiveContentScroll();
-      this.activeView = "subtitle";
-      this.contentViewEntering = true;
-      this.lastSubtitleManualScrollAt = Date.now();
-      this.renderContentPreservingScroll(this.lastSubtitleScrollTop);
-    });
-    this.root.querySelectorAll<HTMLElement>("[data-action='model-option']").forEach((button) => {
-      button.addEventListener("click", () => {
-        void this.switchModel(button.dataset.value ?? "");
-      });
-    });
-    this.root.querySelectorAll<HTMLElement>("[data-action='thinking-toggle']").forEach((toggle) => {
-      toggle.addEventListener("click", () => {
-        void this.toggleThinkingLevel();
-      });
-      toggle.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          void this.toggleThinkingLevel();
-        }
-      });
-    });
-    this.root.querySelectorAll<HTMLElement>("[data-action='thinking-option']").forEach((button) => {
-      button.addEventListener("click", () => {
-        void this.switchThinkingLevel(button.dataset.value ?? "");
-      });
-    });
-    this.root.querySelectorAll<HTMLElement>("[data-action='settings']").forEach((button) => {
-      button.addEventListener("click", () => {
-        this.openSettingsPanel();
-      });
-    });
-    this.root.querySelector("[data-drag-handle]")?.addEventListener("pointerdown", (event) => this.startDrag(event));
-
+    const switchTab = (next: ContentView) => {
+      if (this.activeView === next) return;
+      const tabs = this.q(".tabs"), tr = tabs?.querySelector<HTMLElement>(".tab.active")?.getBoundingClientRect();
+      if (tabs && tr && tr.width > 0) this.st.tabRect = { left: tr.left - tabs.getBoundingClientRect().left, width: tr.width };
+      const curScroller = this.q(this.activeView === "subtitle" ? ".subtitle-view" : ".summary:not(.subtitle-view)");
+      if (curScroller) { if (this.activeView === "subtitle") { this.lastSubtitleScrollTop = curScroller.scrollTop; this.sub.lastManualScrollAt = Date.now(); } else this.lastSummaryScrollTop = curScroller.scrollTop; }
+      this.activeView = next; this.st.tabNavDir = next === "subtitle" ? "forward" : "backward"; this.st.contentViewEntering = true;
+      if (next === "subtitle") { this.sub.lastManualScrollAt = Date.now(); this.renderContentPreservingScroll(this.lastSubtitleScrollTop); } else this.render();
+    };
+    this.q("[data-action='view-summary']")?.addEventListener("click", () => switchTab("summary"));
+    this.q("[data-action='view-subtitle']")?.addEventListener("click", () => switchTab("subtitle"));
+    this.bindHeaderModelEvents();
+    this.qa("[data-action='settings']").forEach((b) => b.addEventListener("click", () => this.openSettingsPanel()));
+    this.q("[data-drag-handle]")?.addEventListener("pointerdown", (e) => this.geometry.startDrag(e as PointerEvent));
     this.bindRootDelegatedEvents();
 
-    const scrollContainer = this.root.querySelector<HTMLElement>(".panel-settings, .summary, .subtitle-view");
-    scrollContainer?.addEventListener("scroll", () => this.handleSummaryScroll(scrollContainer));
-    scrollContainer?.addEventListener("wheel", (event) => this.containSummaryWheel(event), { passive: false });
-    this.root.querySelectorAll<HTMLElement>(".settings-select-menu").forEach((menu) => {
-      menu.addEventListener("click", (event) => {
-        if (event.target !== menu) return;
-        event.preventDefault();
-        event.stopPropagation();
-      });
-    });
-    this.root.querySelectorAll<HTMLDetailsElement>(".custom-provider-group").forEach((group) => {
-      group.addEventListener("toggle", () => {
-        if (!group.open || prefersReducedMotion()) return;
-        group.setAttribute("data-provider-revealing", "true");
-        clearMotionAttribute(group, "data-provider-revealing", 160);
-      });
-    });
-    if (scrollContainer) this.updateScrollFadeState(scrollContainer);
+    const panel = this.q(".panel");
+    if (panel) this.qa(".top-actions, .floating-action-dock").forEach((g) => bindIconTooltipGroup(g, panel));
+    const scroller = this.q(".panel-settings, .summary, .subtitle-view, .source-text-view");
+    scroller?.addEventListener("scroll", () => this.handleSummaryScroll(scroller), { passive: true });
+    scroller?.addEventListener("wheel", (e) => this.containSummaryWheel(e), { passive: false });
+    this.qa(".settings-select-menu").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m) { e.preventDefault(); e.stopPropagation(); } }));
+    this.qa<HTMLDetailsElement>(".custom-provider-group").forEach((g) => g.addEventListener("toggle", () => { if (g.open && !prefersReducedMotion()) { g.setAttribute("data-provider-revealing", "true"); clearMotionAttribute(g, "data-provider-revealing", 160); } }));
+    if (scroller) this.updateScrollFadeState(scroller);
+    if (this.diag.open) this.bindDiagnosticModalInteractions();
+    if (this.st.popconfirmOpen) this.bindPopconfirmDismiss();
     this.ensureSubtitlePlaybackTracking();
-
-    this.bindDocumentResizeEvents();
-    this.bindShortcutRefreshEvents();
+    if (!this.st.docResizeBound) {
+      this.st.docResizeBound = true;
+      document.addEventListener("pointermove", (e) => { if (this.element.getAttribute("data-open") === "true") this.updateResizeCursor(e); }, { passive: true });
+      document.addEventListener("pointerdown", (e) => { if (this.element.getAttribute("data-open") === "true") this.startResize(e); });
+    }
+    if (!this.st.shortcutBound) {
+      this.st.shortcutBound = true;
+      window.addEventListener("focus", () => void this.refreshCommandShortcutsInSettings());
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void this.refreshCommandShortcutsInSettings(); });
+    }
   }
 
-  private bindDocumentResizeEvents(): void {
-    if (this.documentResizeEventsBound) return;
-    this.documentResizeEventsBound = true;
-
-    // Resize support on document because shadow children can cover host edges.
-    document.addEventListener("pointermove", (e) => {
-      if (this.element.getAttribute("data-open") === "true") {
-        this.updateResizeCursor(e);
-      }
-    });
-    document.addEventListener("pointerdown", (e) => {
-      if (this.element.getAttribute("data-open") === "true") {
-        this.startResize(e);
-      }
-    });
-  }
-
-  private bindShortcutRefreshEvents(): void {
-    if (this.shortcutRefreshEventsBound) return;
-    this.shortcutRefreshEventsBound = true;
-    window.addEventListener("focus", () => {
-      void this.refreshCommandShortcutsInSettings();
-    });
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        void this.refreshCommandShortcutsInSettings();
-      }
-    });
-  }
+  private updateResizeCursor(event: PointerEvent): void { this.geometry.updateResizeCursor(event); }
+  private startResize(event: PointerEvent): void { this.geometry.startResize(event); }
 
   private bindRootDelegatedEvents(): void {
-    if (this.rootDelegatedEventsBound) return;
-    this.rootDelegatedEventsBound = true;
-
+    if (this.st.rootEventsBound) return;
+    this.st.rootEventsBound = true;
+    this.kubaiMotion = bindKubaiHoverMotion(this.root, (name) => KUBAI_ICONS[name as KubaiIconName]?.fx);
 
     this.root.addEventListener("click", (event) => {
-      const target = event.target as HTMLElement;
-      const eventOrigin = event.composedPath()[0];
-      const originElement = eventOrigin instanceof Element ? eventOrigin : target;
-      const openModelMenu = this.root.querySelector<HTMLDetailsElement>(".model-menu[open]");
-      const clickedModelMenu = target.closest(".model-menu");
-      if (openModelMenu && clickedModelMenu && target.closest(".model-trigger")) {
-        event.preventDefault();
-        this.closeModelMenu(openModelMenu);
+      const target = event.target as HTMLElement, origin = event.composedPath()[0] instanceof Element ? (event.composedPath()[0] as Element) : target;
+      for (const [sel, trigSel, keepSel] of [[".model-menu", ".model-trigger", ".cascade-submenu"], [".thinking-menu", ".thinking-trigger", ""]] as const) {
+        const openMenu = this.q<HTMLDetailsElement>(`${sel}[open]`);
+        if (!openMenu) continue;
+        const inside = target.closest(sel);
+        if (inside && target.closest(trigSel)) { event.preventDefault(); this.closeDetailsMenu(openMenu); return; }
+        if (!inside && (!keepSel || !target.closest(keepSel))) this.closeDetailsMenu(openMenu);
+      }
+      const clickedSelect = target.closest<HTMLDetailsElement>(".settings-select");
+      this.qa<HTMLDetailsElement>(".settings-select[open]").forEach((s) => { if (s !== clickedSelect) this.closeDetailsMenu(s); });
+      if (clickedSelect && !clickedSelect.open) this.queueFloatingDetailsMenuPosition(clickedSelect);
+      if (this.st.popconfirmOpen && !target.closest(".panel-popconfirm, [data-action='clear-summary-cache']")) this.closeClearAllPopconfirm({ restoreFocus: false });
+      if (origin.classList.contains("settings-select-menu")) { event.preventDefault(); event.stopPropagation(); return; }
+      if (this.providerModelMenu.pickerOpenProviderId && !target.closest(".provider-model-candidates, [data-action='fetch-provider-models'], [data-action='delete-provider-model']")) this.providerModelMenu.closeCandidates();
+
+      const cascadeOpt = origin.closest<HTMLElement>(".cascade-submenu [data-action='model-option']");
+      if (cascadeOpt?.dataset.value) { event.preventDefault(); event.stopPropagation(); this.closeDetailsMenu(this.q<HTMLDetailsElement>(".model-menu[open]")); void this.switchModel(cascadeOpt.dataset.value); return; }
+      const panelOpt = origin.closest<HTMLElement>("[data-action='panel-select-option']");
+      if (panelOpt?.dataset.settingKey && panelOpt.dataset.value) { this.selectPanelOption(panelOpt.dataset.settingKey, panelOpt.dataset.value, panelOpt.textContent?.trim() || panelOpt.dataset.value); return; }
+      const el = target.closest<HTMLElement>("[data-action]");
+      if (el?.dataset.action && this.dispatchDelegatedAction(el, target, event)) return;
+
+      const jump = target.closest<HTMLElement>("[data-source-jump]");
+      if (jump?.dataset.sourceJump) {
+        const parsed = jump.dataset.sourceJumpStart === undefined ? Number.NaN : Number(jump.dataset.sourceJumpStart);
+        const start = Number.isFinite(parsed) && parsed >= 0 ? parsed : this.getTimelineMatcher()?.match(jump.dataset.sourceJump)?.start;
+        const video = document.querySelector("video");
+        if (start !== undefined && video) { try { video.currentTime = start; this.syncActiveSubtitleToVideo({ forceScroll: true }); return; } catch { /* fallback */ } }
+        scrollPageTextIntoView(jump.dataset.sourceJump);
         return;
       }
-      if (openModelMenu && !clickedModelMenu) {
-        this.closeModelMenu(openModelMenu);
-      }
-
-      const openThinkingMenu = this.root.querySelector<HTMLDetailsElement>(".thinking-menu[open]");
-      const clickedThinkingMenu = target.closest(".thinking-menu");
-      if (openThinkingMenu && clickedThinkingMenu && target.closest(".thinking-trigger")) {
-        event.preventDefault();
-        this.closeThinkingMenu(openThinkingMenu);
-        return;
-      }
-      if (openThinkingMenu && !clickedThinkingMenu) {
-        this.closeThinkingMenu(openThinkingMenu);
-      }
-
-      const clickedSettingsSelect = target.closest(".settings-select") as HTMLDetailsElement | null;
-      if (clickedSettingsSelect) {
-        this.closeSettingsSelects(clickedSettingsSelect);
-        this.closeSettingsSelects(clickedSettingsSelect);
-        // 检测菜单是否靠近底部，向上展开避免被 overflow 裁切
-        if (!clickedSettingsSelect.open) {
-          requestAnimationFrame(() => this.updateSelectDirection(clickedSettingsSelect));
-        }
-      } else {
-        this.closeSettingsSelects();
-      }
-
-      if (originElement.classList.contains("settings-select-menu")) {
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-
-      if (
-        this.providerModelMenu.pickerOpenProviderId &&
-        !target.closest(".provider-model-candidates") &&
-        !target.closest("[data-action='fetch-provider-models']") &&
-        !target.closest("[data-action='delete-provider-model']")
-      ) {
-        this.providerModelMenu.closeCandidates();
-      }
-
-      const panelSelectOption = originElement.closest("[data-action='panel-select-option']") as HTMLElement | null;
-      if (panelSelectOption?.dataset.settingKey && panelSelectOption.dataset.value) {
-        this.selectPanelOption(panelSelectOption.dataset.settingKey, panelSelectOption.dataset.value, panelSelectOption.textContent?.trim() || panelSelectOption.dataset.value);
-        return;
-      }
-
-      const addProviderModel = target.closest("[data-action='add-provider-model']") as HTMLElement | null;
-      if (addProviderModel?.dataset.provider) {
-        this.providerModelMenu.addModel(addProviderModel.dataset.provider);
-        return;
-      }
-
-      const deleteProviderModel = target.closest("[data-action='delete-provider-model']") as HTMLElement | null;
-      if (deleteProviderModel?.dataset.provider && deleteProviderModel.dataset.index) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.providerModelMenu.deleteModel(deleteProviderModel.dataset.provider, Number(deleteProviderModel.dataset.index));
-        return;
-      }
-
-      const toggleProviderKey = target.closest("[data-action='toggle-provider-key']") as HTMLElement | null;
-      if (toggleProviderKey?.dataset.provider) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.toggleProviderKey(toggleProviderKey.dataset.provider);
-        return;
-      }
-
-      const fetchProviderModels = target.closest("[data-action='fetch-provider-models']") as HTMLElement | null;
-      if (fetchProviderModels?.dataset.provider) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.providerModelMenu.onFetchClick(fetchProviderModels, fetchProviderModels.dataset.provider);
-        return;
-      }
-
-      const addFetchedProviderModel = target.closest("[data-action='add-fetched-provider-model']") as HTMLElement | null;
-      if (addFetchedProviderModel?.dataset.provider && addFetchedProviderModel.dataset.modelId) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.providerModelMenu.addFetched(addFetchedProviderModel.dataset.provider, addFetchedProviderModel.dataset.modelId);
-        return;
-      }
-
-      const saveCustomProvider = target.closest("[data-action='save-custom-provider']") as HTMLElement | null;
-      if (saveCustomProvider?.dataset.provider) {
-        event.preventDefault();
-        event.stopPropagation();
-        void this.saveCustomProvider(saveCustomProvider.dataset.provider);
-        return;
-      }
-
-      const deleteCustomProvider = target.closest("[data-action='delete-custom-provider']") as HTMLElement | null;
-      if (deleteCustomProvider?.dataset.provider) {
-        event.preventDefault();
-        event.stopPropagation();
-        void this.deleteCustomProvider(deleteCustomProvider.dataset.provider);
-        return;
-      }
-
-      const showSourceText = target.closest("[data-action='show-source-text']") as HTMLElement | null;
-      if (showSourceText) {
-        this.sourceTextViewOpen = true;
-        this.sourceTextViewEntering = true;
-        this.render();
-        const sourceTextView = this.root.querySelector<HTMLElement>(".source-text-view");
-        if (sourceTextView) sourceTextView.scrollTop = 0;
-        setTimeout(() => {
-          this.sourceTextViewEntering = false;
-        }, SOURCE_TEXT_VIEW_ENTER_MS);
-        return;
-      }
-
-      const refreshSource = target.closest("[data-action='refresh-source']") as HTMLElement | null;
-      if (refreshSource) {
-        void this.refreshSource();
-        return;
-      }
-
-      const copySourceText = target.closest("[data-action='copy-source-text']") as HTMLElement | null;
-      if (copySourceText) {
-        void this.copySourceText();
-        return;
-      }
-
-      const downloadSourceText = target.closest("[data-action='download-source-text']") as HTMLElement | null;
-      if (downloadSourceText) {
-        this.downloadSourceText();
-        return;
-      }
-
-      const closeSourceTextView = target.closest("[data-action='close-source-text-view']") as HTMLElement | null;
-      if (closeSourceTextView) {
-        const wrapper = this.root.querySelector<HTMLElement>(".source-text-view-wrapper");
-        if (wrapper) {
-          wrapper.classList.add("exiting");
-          setTimeout(() => {
-            this.sourceTextViewOpen = false;
-            this.render();
-          }, SOURCE_TEXT_VIEW_EXIT_MS);
-        } else {
-          this.sourceTextViewOpen = false;
-          this.render();
-        }
-        return;
-      }
-
-      const openDiagnosticModal = target.closest("[data-action='open-diagnostic-modal']") as HTMLElement | null;
-      if (openDiagnosticModal) {
-        void this.openDiagnosticModal();
-        return;
-      }
-      const closeDiagnosticModal = target.closest("[data-action='close-diagnostic-modal']") as HTMLElement | null;
-      if (closeDiagnosticModal) {
-        const clickedInsideModal = target.closest(".diagnostic-modal") as HTMLElement | null;
-        // 点击 overlay 空白区（不在 modal 内）→ 关闭；点击关闭按钮本身 → 关闭
-        if (!clickedInsideModal || closeDiagnosticModal.matches("button")) {
-          this.closeDiagnosticModal();
-          return;
-        }
-      }
-
-      const copyDiagnosticModal = target.closest("[data-action='copy-diagnostic-modal']") as HTMLElement | null;
-      if (copyDiagnosticModal) {
-        void this.copyDiagnosticModalText();
-        return;
-      }
-
-      const setupDeepSeekWeb = target.closest("[data-action='setup-deepseek-web']") as HTMLElement | null;
-      if (setupDeepSeekWeb) {
-        void this.chooseDeepSeekWebAsProvider();
-        return;
-      }
-
-      const setupCustomProvider = target.closest("[data-action='setup-custom-provider']") as HTMLElement | null;
-      if (setupCustomProvider) {
-        this.addCustomProvider();
-        this.openSettingsPanel();
-        return;
-      }
-
-      const sourceJump = target.closest("[data-source-jump]") as HTMLElement | null;
-      if (sourceJump?.dataset.sourceJump) {
-        const rawStart = sourceJump.dataset.sourceJumpStart;
-        const parsedStart = rawStart === undefined ? Number.NaN : Number(rawStart);
-        const start = Number.isFinite(parsedStart) && parsedStart >= 0 ? parsedStart : undefined;
-        this.jumpToSource(sourceJump.dataset.sourceJump, start);
-        return;
-      }
-
-      // Subtitle seek delegation lives on the persistent root because subtitle rows are conditionally rendered.
-      const item = target.closest("[data-seek]") as HTMLElement;
-      if (item?.dataset.seek) {
-        this.seekToVideo(Number(item.dataset.seek));
-      }
+      const seek = target.closest<HTMLElement>("[data-seek]");
+      if (seek?.dataset.seek) { const v = document.querySelector("video"); if (v) { try { v.currentTime = Number(seek.dataset.seek); this.syncActiveSubtitleToVideo({ forceScroll: true }); } catch { /* ignore */ } } }
     });
 
-
     this.root.addEventListener("toggle", (event) => {
-      const group = event.target as HTMLDetailsElement;
-      if (!group.matches?.(".custom-provider-group")) return;
-      const providerId = group.dataset.customProvider;
-      if (!providerId) return;
-      if (group.open) {
-        this.collapsedProviderGroups.delete(providerId);
-      } else {
-        this.collapsedProviderGroups.add(providerId);
+      const d = event.target as HTMLDetailsElement;
+      if (d.matches?.(".custom-provider-group")) { const id = d.dataset.customProvider; if (id) { if (d.open) this.caches.collapsedGroups.delete(id); else this.caches.collapsedGroups.add(id); } return; }
+      if (d.matches?.(".model-menu, .thinking-menu, .settings-select")) {
+        if (d.open) this.queueFloatingDetailsMenuPosition(d);
+        else { detachFloatingMenuListeners(d); if (d.classList.contains("model-menu") && this.root.contains(d)) this.closeCascadeSubmenu(true); }
       }
     }, true);
 
-    this.root.addEventListener("change", (event) => {
-      const target = event.target as HTMLInputElement;
-      if (!target.closest(".panel-settings")) return;
-      if (!target.matches("input")) return;
-      void this.savePanelSettings({ feedback: false, render: false });
+    this.root.addEventListener("keydown", (raw) => {
+      const event = raw as KeyboardEvent, modal = this.q(".diagnostic-modal");
+      if (this.diag.open && modal) { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); this.closeDiagnosticModal(); } else trapFocusInContainer(event, modal); return; }
+      if (event.key === "Escape") {
+        if (this.st.popconfirmOpen) { event.preventDefault(); event.stopPropagation(); this.closeClearAllPopconfirm({ restoreFocus: true }); return; }
+        if (this.providerModelMenu.pickerOpenProviderId) { event.preventDefault(); event.stopPropagation(); this.providerModelMenu.closeCandidates({ restoreFocus: true }); return; }
+      }
+      const target = event.target instanceof Element ? event.target : null, submenu = target?.closest<HTMLElement>(".cascade-submenu");
+      if (submenu && this.handleCascadeSubmenuKeydown(event, submenu)) return;
+      const details = target?.closest<HTMLDetailsElement>(".model-menu, .thinking-menu, .settings-select");
+      if (details) {
+        const isCascade = details.classList.contains("model-menu-cascade");
+        handleDetailsMenuKeydown(event, details, {
+          onClose: (el) => this.closeDetailsMenu(el), onOpen: (el) => positionFloatingDetailsMenu(el, this.root, (m) => this.closeDetailsMenu(m)),
+          onExpandCascade: isCascade ? (opt) => Boolean(opt.dataset.cascadeProvider && (this.openCascadeSubmenu(opt.dataset.cascadeProvider, true), true)) : undefined,
+          onCollapseCascade: isCascade ? () => Boolean(this.cascade.providerId && (this.closeCascadeSubmenu(false), true)) : undefined
+        });
+      }
     });
 
-    this.root.addEventListener("input", (event) => {
-      const target = event.target as HTMLElement;
-      if (!target.closest(".panel-settings")) return;
-      if (!target.matches("input")) return;
-      const input = target as HTMLInputElement;
-      if (input.type === "checkbox" || input.type === "hidden") return;
-      void this.savePanelSettings({ feedback: false, render: false });
+    const onSettingsField = (event: Event, isInput: boolean) => {
+      const t = event.target as HTMLElement;
+      if (!t.closest(".panel-settings") || !t.matches("input")) return;
+      const input = t as HTMLInputElement;
+      if (input.classList.contains("provider-model-search") || (isInput && (input.type === "checkbox" || input.type === "hidden"))) return;
+      if (isInput && input.dataset.panelProviderField?.endsWith(".name")) this.syncCustomProviderNameInPlace(input.dataset.panelProviderField.slice(0, -5), input.value.trim() || "服务商");
+      void this.savePanelSettings({ feedback: true, render: false });
+    };
+    this.root.addEventListener("change", (e) => onSettingsField(e, false));
+    this.root.addEventListener("input", (e) => onSettingsField(e, true));
+  }
+
+  private dispatchDelegatedAction(el: HTMLElement, target: HTMLElement, event: Event): boolean {
+    const stop = () => { event.preventDefault(); event.stopPropagation(); }, p = el.dataset.provider;
+    const handlers: Record<string, () => boolean> = {
+      "cancel-clear-summary-cache": () => (stop(), this.closeClearAllPopconfirm({ restoreFocus: true }), true),
+      "confirm-clear-summary-cache": () => (stop(), void (async () => { this.closeClearAllPopconfirm({ immediate: true, restoreFocus: true }); await clearPageCaches(); this.cache = undefined; this.startSettingsFeedback("all-cache"); })(), true),
+      "add-provider-model": () => Boolean(p && (this.providerModelMenu.addModel(p), true)),
+      "delete-provider-model": () => Boolean(p && el.dataset.index && (stop(), this.providerModelMenu.deleteModel(p, Number(el.dataset.index)), true)),
+      "toggle-provider-key": () => Boolean(p && (stop(), this.toggleProviderKey(p), true)),
+      "fetch-provider-models": () => Boolean(p && (stop(), this.providerModelMenu.onFetchClick(el, p), true)),
+      "add-fetched-provider-model": () => Boolean(p && el.dataset.modelId && (stop(), this.providerModelMenu.addFetched(p, el.dataset.modelId), true)),
+      "delete-custom-provider": () => Boolean(p && (stop(), void this.deleteCustomProvider(p), true)),
+      "show-source-text": () => {
+        if (this.panelView === "content" && !this.sourceTextViewOpen) {
+          const cur = this.q(this.activeView === "subtitle" ? ".subtitle-view" : ".summary:not(.subtitle-view)");
+          if (cur) { if (this.activeView === "subtitle") this.lastSubtitleScrollTop = cur.scrollTop; else this.lastSummaryScrollTop = cur.scrollTop; }
+          this.st.savedContentChromeHidden = this.st.summaryChromeHidden;
+        }
+        this.clearTimer("sourceTextEnter", "sourceTextExit"); this.sourceTextViewOpen = true; this.lastSourceTextScrollTop = 0; this.st.sourceTextViewEntering = true; this.render();
+        const v = this.q(".source-text-view"); if (v) v.scrollTop = 0;
+        this.setTimer("sourceTextEnter", SOURCE_TEXT_VIEW_ENTER_MS, () => { this.st.sourceTextViewEntering = false; });
+        return true;
+      },
+      "refresh-source": () => (void this.refreshSource(), true),
+      "copy-source-text": () => (void this.exportSourceText("copy"), true),
+      "download-source-text": () => (void this.exportSourceText("download"), true),
+      "close-source-text-view": () => {
+        if (this.sourceTextViewOpen && !this.caches.timers.has("sourceTextExit")) {
+          this.clearTimer("sourceTextEnter", "sourceTextExit", "dockHide"); this.st.sourceTextViewEntering = false;
+          this.q(".panel")?.classList.remove("dock-hidden");
+          this.exitAnimated(this.q(".source-text-view-wrapper"), "exiting", SOURCE_TEXT_VIEW_EXIT_MS, "sourceTextExit", () => {
+            this.sourceTextViewOpen = false;
+            this.st.summaryChromeHidden = this.st.savedContentChromeHidden;
+            this.st.savedContentChromeHidden = false;
+            this.renderContentPreservingScroll(this.activeView === "subtitle" ? this.lastSubtitleScrollTop : this.lastSummaryScrollTop);
+          });
+        }
+        return true;
+      },
+      "open-diagnostic-modal": () => (void this.openDiagnosticModal(el), true),
+      "close-diagnostic-modal": () => !target.closest(".diagnostic-modal") || el.matches("button") ? (this.closeDiagnosticModal(), true) : false,
+      "copy-diagnostic-modal": () => (void this.copyDiagnosticModalText(), true),
+      "setup-deepseek-web": () => (void this.chooseDeepSeekWebAsProvider(), true),
+      "setup-custom-provider": () => (this.addCustomProvider(), this.openSettingsPanel(), true)
+    };
+    return handlers[el.dataset.action ?? ""]?.() ?? false;
+  }
+
+  private queueFloatingDetailsMenuPosition(details: HTMLDetailsElement): void {
+    const epoch = this.st.overlayEpoch;
+    requestAnimationFrame(() => {
+      if (!this.isOverlayHostOpen() || epoch !== this.st.overlayEpoch || !this.root.contains(details) || !details.open || details.classList.contains("closing")) { detachFloatingMenuListeners(details); return; }
+      positionFloatingDetailsMenu(details, this.root, (target) => this.closeDetailsMenu(target));
     });
   }
 
-  private closeModelMenu(menu = this.root.querySelector<HTMLDetailsElement>(".model-menu[open]")): void {
-    if (!menu || !menu.hasAttribute("open") || menu.classList.contains("closing")) return;
-    menu.classList.add("closing");
-    window.setTimeout(() => {
-      menu.removeAttribute("open");
-      menu.classList.remove("closing");
-    }, 160);
-  }
-
-  private closeThinkingMenu(menu = this.root.querySelector<HTMLDetailsElement>(".thinking-menu[open]")): void {
-    if (!menu || !menu.hasAttribute("open") || menu.classList.contains("closing")) return;
-    menu.classList.add("closing");
-    window.setTimeout(() => {
-      menu.removeAttribute("open");
-      menu.classList.remove("closing");
-    }, 160);
-  }
-
-
-  private closeSettingsSelects(except?: HTMLDetailsElement): void {
-    this.root.querySelectorAll<HTMLDetailsElement>(".settings-select[open]").forEach((select) => {
-      if (select !== except) this.closeSettingsSelect(select);
-    });
-  }
-
-  private updateSelectDirection(select: HTMLDetailsElement): void {
-    if (!select.open) return;
-    const rect = select.getBoundingClientRect();
-    const menu = select.querySelector(".settings-select-menu");
+  private closeDetailsMenu(menu: HTMLDetailsElement | null | undefined): void {
     if (!menu) return;
-    const menuHeight = menu.scrollHeight || 200;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    select.classList.toggle("settings-select-up", spaceBelow < menuHeight + 12 && rect.top > menuHeight + 12);
-  }
-
-  private closeSettingsSelect(select: HTMLDetailsElement): void {
-    if (!select.hasAttribute("open") || select.classList.contains("closing")) return;
-    if (prefersReducedMotion()) {
-      select.removeAttribute("open");
-      select.classList.remove("closing");
-      return;
-    }
-    select.classList.add("closing");
-    window.setTimeout(() => {
-      select.removeAttribute("open");
-      select.classList.remove("closing");
-    }, LIQUID_MENU_CLOSE_MS);
+    if (!this.root.contains(menu)) { detachFloatingMenuListeners(menu); return; }
+    if (menu.classList.contains("model-menu")) this.closeCascadeSubmenu(false);
+    if (!menu.hasAttribute("open") || menu.classList.contains("closing")) return;
+    detachFloatingMenuListeners(menu);
+    if (prefersReducedMotion()) { menu.removeAttribute("open"); menu.classList.remove("closing"); return; }
+    menu.classList.add("closing");
+    window.setTimeout(() => { menu.removeAttribute("open"); menu.classList.remove("closing"); }, MENU_CLOSE_MS);
   }
 
   private closeSettingsPanel(): void {
-    this.providerModelMenu.closeCandidates();
-    if (this.settingsExitTimer !== undefined) {
-      window.clearTimeout(this.settingsExitTimer);
-      this.settingsExitTimer = undefined;
-    }
-    if (prefersReducedMotion()) {
-      this.settingsExiting = false;
-      this.panelView = "content";
-      this.render();
-      return;
-    }
-    const settingsPanel = this.root.querySelector<HTMLElement>(".panel-settings");
-    if (!settingsPanel) {
-      this.settingsExiting = false;
-      this.panelView = "content";
-      this.render();
-      return;
-    }
-    this.settingsEntering = false;
-    this.settingsExiting = true;
-    settingsPanel.classList.remove("entering");
-    settingsPanel.classList.add("exiting");
-    this.settingsExitTimer = window.setTimeout(() => {
-      this.settingsExiting = false;
-      this.panelView = "content";
-      this.settingsExitTimer = undefined;
-      this.render();
-    }, SETTINGS_EXIT_MS);
+    this.providerModelMenu.closeCandidates({ immediate: true, restoreFocus: false });
+    this.closeClearAllPopconfirm({ immediate: true, restoreFocus: false });
+    this.clearTimer("settingsExit"); this.st.settingsEntering = false;
+    const sp = this.q(".panel-settings");
+    this.st.settingsExiting = Boolean(sp && !prefersReducedMotion());
+    this.exitAnimated(sp, "exiting", SETTINGS_EXIT_MS, "settingsExit", () => { this.st.settingsExiting = false; this.panelView = "content"; this.render(); });
   }
 
   private async probeDeepSeekWebFromSettings(force = false): Promise<void> {
-    if (!this.settings || (!force && this.settings.deepseekWebStatus === "available") || this.deepseekWebProbeInFlight) return;
-    this.deepseekWebProbeInFlight = true;
+    if (!this.settings || (!force && this.settings.deepseekWebStatus === "available") || this.st.probeInFlight) return;
+    this.st.probeInFlight = true; this.clearTimer("deepseekProbe"); if (force) this.deepseekProbeGate.start();
+    let ok = false;
     try {
-      const result = await probeDeepSeekWeb();
-      if (!result || typeof result.status !== "string" || typeof result.checkedAt !== "number") return;
-      if (!this.settings) return;
-      this.settings = {
-        ...this.settings,
-        deepseekWebStatus: result.status,
-        deepseekWebLastCheckedAt: result.checkedAt,
-        ...(result.ok && result.models?.length ? { deepseekWebModels: result.models } : {})
-      };
-      // Refresh providers so the model dropdown picks up dynamic models from storage
-      try {
-        this.providers = await getProviders();
-      } catch {
-        // ignore — providers will refresh on next render
+      const res = await probeDeepSeekWeb();
+      if (!res || typeof res.status !== "string" || typeof res.checkedAt !== "number" || !this.settings) return;
+      ok = Boolean(res.ok);
+      this.settings = { ...this.settings, deepseekWebStatus: res.status, deepseekWebLastCheckedAt: res.checkedAt, ...(res.ok && res.models?.length ? { deepseekWebModels: res.models } : {}) };
+      try { this.providers = await getProviders(); } catch { /* ignore */ }
+    } catch { ok = false; } finally {
+      this.st.probeInFlight = false;
+      if (force) {
+        this.deepseekProbeGate.stop(); this.st.probeFeedback = ok ? "success" : "failure";
+        this.setTimer("deepseekProbe", 900, () => { this.st.probeFeedback = undefined; this.syncProbeButton(); });
       }
-    } catch {
-      return;
-    } finally {
-      this.deepseekWebProbeInFlight = false;
     }
-    if (this.panelView === "settings") this.renderSettingsInPlace();
+    if (this.panelView === "settings") { this.renderSettingsInPlace(); this.syncProbeButton(); }
   }
 
   private selectPanelOption(key: string, value: string, label: string): void {
-    if (key === "defaultProvider" && value === "__add_custom_provider__") {
-      this.addCustomProvider();
-      return;
-    }
-    const details = Array.from(this.root.querySelectorAll<HTMLDetailsElement>(".settings-select")).find((item) => item.dataset.panelSelect === key);
-    const input = details?.querySelector<HTMLInputElement>("input[type='hidden']");
-    const triggerLabel = details?.querySelector<HTMLElement>(".settings-select-label");
-    if (input) input.value = value;
-    if (triggerLabel) triggerLabel.textContent = label;
-    if (details) {
-      const options = details.querySelectorAll<HTMLElement>("[data-action='panel-select-option']");
-      options.forEach((opt) => {
-        const isActive = opt.dataset.value === value;
-        opt.classList.toggle("active", isActive);
-        const indicator = opt.querySelector<HTMLElement>(".liquid-option-active-indicator");
-        if (isActive && !indicator) opt.insertAdjacentHTML("beforeend", renderActiveIndicator(true));
-        else if (!isActive && indicator) indicator.remove();
-      });
-    }
-    if (details) this.closeSettingsSelect(details);
+    if (key === "defaultProvider" && value === "__add_custom_provider__") { this.addCustomProvider(); return; }
+    const details = Array.from(this.qa<HTMLDetailsElement>(".settings-select")).find((i) => i.dataset.panelSelect === key);
+    const input = details?.querySelector<HTMLInputElement>("input[type='hidden']"), trig = details?.querySelector<HTMLElement>(".settings-select-label");
+    if (input) input.value = value; if (trig) trig.textContent = label;
+    details?.querySelectorAll<HTMLElement>("[data-action='panel-select-option']").forEach((opt) => {
+      const active = opt.dataset.value === value, ind = opt.querySelector(".liquid-option-active-indicator");
+      opt.classList.toggle("active", active);
+      if (active && !ind) opt.append(this.createElementFromHtml(renderActiveIndicator(true))); else if (!active && ind) ind.remove();
+    });
+    if (details) this.closeDetailsMenu(details);
     if (key === "defaultProvider" && isProviderId(value) && this.settings) {
-      const scrollTop = this.root.querySelector<HTMLElement>(".panel-settings")?.scrollTop ?? 0;
-      this.settings = { ...this.settings, defaultProvider: value };
-      this.renderSettingsInPlace(scrollTop);
-      void this.savePanelSettings({ feedback: false, render: false });
-      return;
+      const top = this.q(".panel-settings")?.scrollTop ?? 0;
+      this.settings = { ...this.settings, defaultProvider: value }; this.renderSettingsInPlace(top);
     }
-    void this.savePanelSettings({ feedback: false, render: false });
+    void this.savePanelSettings({ feedback: true, render: false });
   }
 
   private addCustomProvider(): void {
     if (!this.settings || !this.providers) return;
-    const providers = sanitizePanelProviders(this.providers);
-    const draft = addCustomProviderDraft(providers);
-    const providerId = draft.providerId;
-    this.providers = draft.providers;
-    this.settings = { ...this.settings, defaultProvider: providerId };
-    this.collapsedProviderGroups.delete(providerId);
-    this.providerModelMenu.menu = undefined;
-    this.renderSettingsInPlace();
-    void this.savePanelSettings({ feedback: false, render: false });
+    const draft = addCustomProviderDraft(sanitizePanelProviders(this.providers));
+    this.providers = draft.providers; this.settings = { ...this.settings, defaultProvider: draft.providerId };
+    this.caches.collapsedGroups.delete(draft.providerId); this.providerModelMenu.menu = undefined;
+    this.renderSettingsInPlace(); void this.savePanelSettings({ feedback: false, render: false });
   }
 
-  /** 引导卡第一条路：把 DeepSeek 网页版设为默认服务商，立刻回到正文并生成。 */
   private async chooseDeepSeekWebAsProvider(): Promise<void> {
     if (!this.settings || !this.providers) return;
     this.settings = { ...this.settings, defaultProvider: DEEPSEEK_WEB_PROVIDER_ID };
-    this.providers = {
-      ...this.providers,
-      [DEEPSEEK_WEB_PROVIDER_ID]: createDeepSeekWebProviderConfig(
-        this.providers[DEEPSEEK_WEB_PROVIDER_ID]?.selectedModel ?? DEEPSEEK_WEB_MODELS[0]?.id ?? "",
-        this.settings.deepseekWebModels
-      )
-    };
-    await saveSettings(this.settings);
-    await saveProviders(this.providers);
-    this.panelView = "content";
-    this.render();
-    await this.generateSummary();
+    this.providers = { ...this.providers, [DEEPSEEK_WEB_PROVIDER_ID]: this.resolveWebProviderConfig(DEEPSEEK_WEB_PROVIDER_ID)! };
+    await saveSettings(this.settings); await saveProviders(this.providers);
+    this.panelView = "content"; this.render(); await this.generateSummary();
   }
 
   private toggleProviderKey(providerId: string): void {
     if (!this.providers?.[providerId]) return;
     this.providers = this.readPanelProviders(sanitizePanelProviders(this.providers));
-    if (this.visibleProviderKeys.has(providerId)) {
-      this.visibleProviderKeys.delete(providerId);
-    } else {
-      this.visibleProviderKeys.add(providerId);
+    if (this.caches.visibleKeys.has(providerId)) this.caches.visibleKeys.delete(providerId); else this.caches.visibleKeys.add(providerId);
+    const vis = this.caches.visibleKeys.has(providerId), esc = cssEscape(providerId);
+    const input = this.q<HTMLInputElement>(`[data-panel-provider-field="${esc}.apiKey"]`), btn = this.q<HTMLButtonElement>(`[data-action='toggle-provider-key'][data-provider="${esc}"]`);
+    if (input) input.type = vis ? "text" : "password";
+    if (btn) { btn.classList.remove("pressed"); btn.setAttribute("aria-label", vis ? "隐藏 API Key" : "显示 API Key"); setTrustedInnerHTML(btn, renderKubaiIcon(vis ? "eye-off" : "eye")); }
+  }
+
+  private syncCustomProviderNameInPlace(providerId: string, label: string): void {
+    const esc = cssEscape(providerId), title = this.q(`[data-custom-provider="${esc}"] .custom-provider-title`), sel = this.q("[data-panel-select='defaultProvider']");
+    if (title) title.textContent = label;
+    if (!sel) return;
+    const opt = sel.querySelector<HTMLElement>(`[data-action='panel-select-option'][data-value="${esc}"] .liquid-option-label`);
+    if (opt) opt.textContent = label;
+    if (sel.querySelector<HTMLInputElement>("input[type='hidden']")?.value === providerId) {
+      const trig = sel.querySelector<HTMLElement>(".settings-select-label"); if (trig) trig.textContent = label;
     }
-    this.updateProviderKeyVisibility(providerId);
-  }
-
-  private updateProviderKeyVisibility(providerId: string): void {
-    const visible = this.visibleProviderKeys.has(providerId);
-    const input = this.root.querySelector<HTMLInputElement>(`[data-panel-provider-field="${cssEscape(providerId)}.apiKey"]`);
-    const button = this.root.querySelector<HTMLButtonElement>(`[data-action='toggle-provider-key'][data-provider="${cssEscape(providerId)}"]`);
-    if (input) input.type = visible ? "text" : "password";
-    if (!button) return;
-    button.setAttribute("aria-label", visible ? "隐藏 API Key" : "显示 API Key");
-    setTrustedInnerHTML(button, renderLucideIcon(visible ? "eye-off" : "eye"));
-  }
-
-  private async saveCustomProvider(providerId: string): Promise<void> {
-    if (!this.settings || !this.providers?.[providerId]) return;
-    const scrollTop = this.root.querySelector<HTMLElement>(".panel-settings")?.scrollTop ?? 0;
-    const nextProviders = this.readPanelProviders(sanitizePanelProviders(this.providers));
-    const nextSettings = settingsWithValidDefaultProvider(this.settings, nextProviders);
-
-    this.providers = nextProviders;
-    this.settings = nextSettings;
-    this.renderSettingsInPlace(scrollTop);
-    await saveSettings(nextSettings);
-    await saveProviders(nextProviders);
   }
 
   private async deleteCustomProvider(providerId: string): Promise<void> {
     if (!this.settings || !this.providers?.[providerId]) return;
-    const scrollTop = this.root.querySelector<HTMLElement>(".panel-settings")?.scrollTop ?? 0;
-    const nextProviders = this.readPanelProviders(sanitizePanelProviders(this.providers));
+    const top = this.q(".panel-settings")?.scrollTop ?? 0, nextProviders = this.readPanelProviders(sanitizePanelProviders(this.providers));
     delete nextProviders[providerId];
-    const nextSettings = { ...this.settings, defaultProvider: DEEPSEEK_WEB_PROVIDER_ID };
-
-    this.providerModelMenu.menu = undefined;
-    this.providerModelMenu.pickerOpenProviderId = undefined;
-    this.providers = nextProviders;
-    this.settings = nextSettings;
-    this.renderSettingsInPlace(scrollTop);
-    await saveSettings(nextSettings);
-    await saveProviders(nextProviders);
-  }
-
-  private resetSummaryScroll(): void {
-    const scrollContainer = this.root.querySelector<HTMLElement>(".summary, .subtitle-view");
-    if (scrollContainer) scrollContainer.scrollTop = 0;
-    this.lastSummaryScrollTop = 0;
-    this.setSummaryChromeHidden(false);
-    if (scrollContainer) this.updateScrollFadeState(scrollContainer);
-  }
-
-  private rememberActiveContentScroll(): void {
-    const subtitleView = this.root.querySelector<HTMLElement>(".subtitle-view");
-    if (this.activeView === "subtitle" && subtitleView) {
-      this.lastSubtitleScrollTop = subtitleView.scrollTop;
-      this.lastSubtitleManualScrollAt = Date.now();
-      return;
-    }
-    const summary = this.root.querySelector<HTMLElement>(".summary:not(.subtitle-view)");
-    if (this.activeView === "summary" && summary) {
-      this.lastSummaryScrollTop = summary.scrollTop;
-    }
+    this.providerModelMenu.menu = undefined; this.providerModelMenu.pickerOpenProviderId = undefined;
+    this.providers = nextProviders; this.settings = { ...this.settings, defaultProvider: DEEPSEEK_WEB_PROVIDER_ID };
+    this.renderSettingsInPlace(top); await saveSettings(this.settings); await saveProviders(nextProviders);
   }
 
   private handleSummaryScroll(summary: HTMLElement): void {
-    const scrollTop = summary.scrollTop;
-    const isSubtitleView = summary.classList.contains("subtitle-view");
-    const isSummaryView = summary.classList.contains("summary") && !isSubtitleView;
-    const previousScrollTop = isSubtitleView ? this.lastSubtitleScrollTop : isSummaryView ? this.lastSummaryScrollTop : scrollTop;
-    const delta = scrollTop - previousScrollTop;
+    const top = summary.scrollTop, isSub = summary.classList.contains("subtitle-view"), isSrc = summary.classList.contains("source-text-view"), isSum = summary.classList.contains("summary") && !isSub;
+    const delta = top - (isSub ? this.lastSubtitleScrollTop : isSrc ? this.lastSourceTextScrollTop : isSum ? this.lastSummaryScrollTop : top);
     this.updateScrollFadeState(summary);
-    if (summary.classList.contains("panel-settings")) {
-      this.providerModelMenu.reposition();
-    }
-
-    if (this.activeView === "subtitle" && isSubtitleView && !this.autoScrollingSubtitle) {
-      this.lastSubtitleManualScrollAt = Date.now();
-    }
-
-    if (scrollTop <= 0) {
-      this.setSummaryChromeHidden(false);
-    } else if (delta > 6 && scrollTop > 50) {
-      const maxScrollTop = summary.scrollHeight - summary.clientHeight;
-      // Guard: if the content barely overflows (positive but small maxScrollTop),
-      // collapsing chrome would eliminate overflow entirely — the browser clamps
-      // scrollTop to 0, which reverses the hide and creates a flicker feedback loop
-      // on every wheel notch. Skip hiding when 0 < maxScrollTop <= CHROME_COLLAPSE_HEIGHT.
-      // (maxScrollTop <= 0 means no overflow or unknown dimensions — preserve original behavior.)
-      if (maxScrollTop <= 0 || maxScrollTop > CHROME_COLLAPSE_HEIGHT) {
-        this.setSummaryChromeHidden(true);
-      }
-    } else if (delta < -6) {
-      this.setSummaryChromeHidden(false);
-    }
-
-    if (isSubtitleView) {
-      this.lastSubtitleScrollTop = scrollTop;
-    } else if (isSummaryView) {
-      this.lastSummaryScrollTop = scrollTop;
+    if (summary.classList.contains("panel-settings")) this.syncSettingsHeadScroll(summary);
+    if (isSrc) this.q(".source-text-view-header")?.classList.toggle("scrolled", top > 1);
+    if (this.activeView === "subtitle" && isSub && !this.sub.autoScrolling) this.sub.lastManualScrollAt = Date.now();
+    if (top <= 0 || delta < -6) this.setSummaryChromeHidden(false);
+    else if (delta > 6 && top > 50) { const maxTop = summary.scrollHeight - summary.clientHeight; if (maxTop <= 0 || maxTop > CHROME_COLLAPSE_HEIGHT) this.setSummaryChromeHidden(true); }
+    if (isSub) this.lastSubtitleScrollTop = top; else if (isSrc) this.lastSourceTextScrollTop = top; else if (isSum) this.lastSummaryScrollTop = top;
+    if (!summary.classList.contains("panel-settings") && !this.sub.autoScrolling && Math.abs(delta) >= 4) {
+      this.hideDockForScroll();
     }
   }
 
-  private updateScrollFadeState(summary: HTMLElement): void {
-    const maxScrollTop = summary.scrollHeight - summary.clientHeight;
-    const hasOverflow = maxScrollTop > 1;
-    const atBottom = !hasOverflow || summary.scrollTop >= maxScrollTop - 1;
-    const panel = this.root.querySelector(".panel");
+  private syncSettingsHeadScroll(sp: HTMLElement): void { const s = sp.scrollTop > 4; sp.toggleAttribute("data-scrolled", s); sp.querySelector(".settings-head")?.classList.toggle("scrolled", s); }
 
-    panel?.classList.toggle("scroll-has-overflow", hasOverflow);
-    panel?.classList.toggle("scroll-at-bottom", atBottom);
+  private updateScrollFadeState(el: HTMLElement): void {
+    const maxTop = el.scrollHeight - el.clientHeight, panel = this.q(".panel");
+    panel?.classList.toggle("scroll-has-overflow", maxTop > 1);
+    panel?.classList.toggle("scroll-at-bottom", maxTop <= 1 || el.scrollTop >= maxTop - 1);
   }
 
-  private containSummaryWheel(event: WheelEvent): void {
-    const summary = event.currentTarget;
-    if (!(summary instanceof HTMLElement)) return;
+  private containSummaryWheel(event: WheelEvent, toggleDock = true): void {
+    const el = event.currentTarget;
+    if (!(el instanceof HTMLElement)) return;
+    const maxTop = el.scrollHeight - el.clientHeight;
+    if (toggleDock && !el.classList.contains("panel-settings")) this.updateDockScrollState(event.deltaY);
+    if (maxTop <= 0 || (event.deltaY < 0 && el.scrollTop <= 0) || (event.deltaY > 0 && el.scrollTop >= maxTop - 1)) { event.preventDefault(); event.stopPropagation(); }
+  }
 
-    const maxScrollTop = summary.scrollHeight - summary.clientHeight;
-    const scrollingUp = event.deltaY < 0;
-    const scrollingDown = event.deltaY > 0;
-    if (scrollingDown) this.hideActionDockDuringScroll();
-    if (scrollingUp) this.showActionDock();
-    const atTop = summary.scrollTop <= 0;
-    const atBottom = summary.scrollTop >= maxScrollTop - 1;
+  private hideDockForScroll(): void {
+    const dock = this.q<HTMLElement>(".floating-action-dock");
+    if (!dock) return;
+    if (this.isDockStatusExpanded() || dock.classList.contains("is-expanded-status") || (this.root.activeElement && dock.contains(this.root.activeElement))) {
+      this.st.dockDelta = 0;
+      this.clearTimer("dockHide");
+      this.setDockScrollHidden(false);
+      return;
+    }
+    this.setDockScrollHidden(true);
+    this.setTimer("dockHide", DOCK_SCROLL_IDLE_MS, () => this.setDockScrollHidden(false));
+  }
 
-    if (maxScrollTop <= 0 || (scrollingUp && atTop) || (scrollingDown && atBottom)) {
-      event.preventDefault();
-      event.stopPropagation();
+  private updateDockScrollState(deltaY: number): void {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    const dock = this.q<HTMLElement>(".floating-action-dock"), panel = this.q(".panel");
+    if (this.isDockStatusExpanded() || dock?.classList.contains("is-expanded-status") || (dock && this.root.activeElement && dock.contains(this.root.activeElement))) {
+      this.st.dockDelta = 0;
+      this.clearTimer("dockHide");
+      this.setDockScrollHidden(false);
+      return;
+    }
+    if (panel?.classList.contains("dock-hidden") && Math.abs(deltaY) >= 4) {
+      this.st.dockDelta = 0;
+      this.hideDockForScroll();
+      return;
+    }
+    if ((this.st.dockDelta > 0 && deltaY < 0) || (this.st.dockDelta < 0 && deltaY > 0)) this.st.dockDelta = 0;
+    this.st.dockDelta += deltaY;
+    if (Math.abs(this.st.dockDelta) >= DOCK_HIDE_THRESHOLD) {
+      this.st.dockDelta = 0;
+      this.hideDockForScroll();
     }
   }
 
-  private hideActionDockDuringScroll(): void {
-    const panel = this.root.querySelector(".panel");
-    panel?.classList.add("dock-hidden");
-    if (this.dockHideTimer !== undefined) {
-      window.clearTimeout(this.dockHideTimer);
-    }
-    this.dockHideTimer = window.setTimeout(() => {
-      panel?.classList.remove("dock-hidden");
-      this.dockHideTimer = undefined;
-    }, 520);
+  private syncToastBottomOffset(): void {
+    const panel = this.q(".panel"), dock = this.q(".floating-action-dock");
+    setToastBottomOffset(!dock || !panel || panel.classList.contains("dock-hidden") ? 24 : 32 + (dock.offsetHeight || 46));
   }
 
-  private showActionDock(): void {
-    const panel = this.root.querySelector(".panel");
-    if (this.dockHideTimer !== undefined) {
-      window.clearTimeout(this.dockHideTimer);
-      this.dockHideTimer = undefined;
+  private syncTabsIndicator(animate: boolean): void {
+    const tabs = this.q(".tabs"), ind = tabs?.querySelector<HTMLElement>(".tabs-indicator"), active = tabs?.querySelector<HTMLElement>(".tab.active");
+    if (!tabs || !ind || !active) return;
+    const tr = active.getBoundingClientRect(), nextLeft = tr.width > 0 ? tr.left - tabs.getBoundingClientRect().left : active.offsetLeft, nextWidth = tr.width > 0 ? tr.width : active.offsetWidth;
+    const prev = this.st.tabRect; this.st.tabRect = { left: nextLeft, width: nextWidth };
+    ind.style.transform = `translateX(${nextLeft}px)`; ind.style.width = `${nextWidth}px`;
+    if (animate && prev && !prefersReducedMotion() && typeof ind.animate === "function" && (Math.abs(prev.left - nextLeft) > 0.5 || Math.abs(prev.width - nextWidth) > 0.5)) {
+      ind.animate([{ transform: `translateX(${prev.left}px)`, width: `${prev.width}px` }, { transform: `translateX(${nextLeft}px)`, width: `${nextWidth}px` }], { duration: 220, easing: "cubic-bezier(0.23, 1, 0.32, 1)" });
     }
-    panel?.classList.remove("dock-hidden");
   }
 
   private setSummaryChromeHidden(hidden: boolean): void {
-    if (hidden === this.summaryChromeHidden) return;
-    this.summaryChromeHidden = hidden;
-    this.root.querySelector(".panel")?.classList.toggle("scrolled", hidden);
+    const panel = this.q(".panel");
+    if (hidden === this.st.summaryChromeHidden && Boolean(panel?.classList.contains("scrolled")) === hidden) return;
+    this.st.summaryChromeHidden = hidden; panel?.classList.toggle("scrolled", hidden);
   }
 
   private ensureSubtitlePlaybackTracking(): void {
     const video = document.querySelector("video") ?? undefined;
-    if (video === this.trackedVideo) {
-      this.syncActiveSubtitleToVideo({ forceScroll: false });
-      return;
+    if (video !== this.trackedVideo) {
+      this.trackedVideo?.removeEventListener("timeupdate", this.handleVideoTimeUpdate);
+      this.trackedVideo = video; this.trackedVideo?.addEventListener("timeupdate", this.handleVideoTimeUpdate);
     }
-
-    this.trackedVideo?.removeEventListener("timeupdate", this.handleVideoTimeUpdate);
-    this.trackedVideo = video;
-    this.trackedVideo?.addEventListener("timeupdate", this.handleVideoTimeUpdate);
     this.syncActiveSubtitleToVideo({ forceScroll: false });
   }
 
-  private readonly handleVideoTimeUpdate = (): void => {
-    this.syncActiveSubtitleToVideo({ forceScroll: false });
-  };
+  private readonly handleVideoTimeUpdate = (): void => { this.syncActiveSubtitleToVideo({ forceScroll: false }); };
+
+  private ensureSubtitleItemCache(): HTMLElement[] {
+    if (this.sub.items) return this.sub.items;
+    const cached: HTMLElement[] = [];
+    this.sub.activeEl = undefined;
+    const view = this.q(".subtitle-view");
+    if (view) {
+      const list = view.querySelector<HTMLElement>(".subtitle-list") ?? view;
+      for (let i = 0; i < list.children.length; i += 1) {
+        const el = list.children[i] as HTMLElement;
+        const raw = el.getAttribute("data-subtitle-index");
+        if (raw !== null) {
+          const idx = Number(raw);
+          if (Number.isInteger(idx) && idx >= 0) cached[idx] = el;
+          if (el.classList.contains("active")) this.sub.activeEl = el;
+        }
+      }
+      if (cached.length === 0) {
+        const items = view.querySelectorAll<HTMLElement>(".subtitle-item[data-subtitle-index]");
+        for (let i = 0; i < items.length; i += 1) {
+          const el = items[i], idx = Number(el.getAttribute("data-subtitle-index"));
+          if (Number.isInteger(idx) && idx >= 0) cached[idx] = el;
+          if (el.classList.contains("active")) this.sub.activeEl = el;
+        }
+      }
+    }
+    this.sub.items = cached;
+    return cached;
+  }
 
   private syncActiveSubtitleToVideo({ forceScroll }: { forceScroll: boolean }): void {
     const video = this.trackedVideo ?? document.querySelector("video");
     if (!video) return;
-
     const index = this.findActiveSubtitleIndex(video.currentTime);
     if (index < 0) {
-      this.activeSubtitleIndex = -1;
+      this.sub.activeIndex = -1;
+      if (this.sub.activeEl) { this.sub.activeEl.classList.remove("active"); this.sub.activeEl.removeAttribute("aria-current"); this.sub.activeEl = undefined; }
       return;
     }
-
-    const previousIndex = this.activeSubtitleIndex;
-    this.activeSubtitleIndex = index;
-    const items = Array.from(this.root.querySelectorAll<HTMLElement>(".subtitle-item[data-subtitle-index]"));
-    for (const item of items) {
-      const isActive = item.dataset.subtitleIndex === String(index);
-      item.classList.toggle("active", isActive);
-      if (isActive) {
-        item.setAttribute("aria-current", "true");
-      } else {
-        item.removeAttribute("aria-current");
-      }
+    const prevIndex = this.sub.activeIndex; this.sub.activeIndex = index;
+    // Fast path: unchanged cue & synced DOM element -> 0 DOM queries, 0 DOM writes.
+    if (index === prevIndex && this.sub.activeEl && this.sub.items) {
+      if (forceScroll) this.scrollActiveSubtitleIntoView(index);
+      return;
     }
-
-    if (forceScroll || (index !== previousIndex && this.shouldAutoFollowSubtitle())) {
-      this.scrollActiveSubtitleIntoView(index);
-    }
+    const nextEl = this.ensureSubtitleItemCache()[index];
+    if (this.sub.activeEl && this.sub.activeEl !== nextEl) { this.sub.activeEl.classList.remove("active"); this.sub.activeEl.removeAttribute("aria-current"); }
+    if (nextEl) { nextEl.classList.add("active"); nextEl.setAttribute("aria-current", "true"); }
+    this.sub.activeEl = nextEl;
+    if (forceScroll || (index !== prevIndex && this.activeView === "subtitle" && Date.now() - this.sub.lastManualScrollAt > 1800)) this.scrollActiveSubtitleIntoView(index);
   }
 
   private findActiveSubtitleIndex(currentTime: number): number {
-    const segments = this.cache?.source.segments;
-    if (!segments?.length || !Number.isFinite(currentTime)) return -1;
-
-    for (let index = 0; index < segments.length; index += 1) {
-      const segment = segments[index];
-      if (!segment) continue;
-      const next = segments[index + 1];
-      const end = next?.start ?? segment.end;
-      if (currentTime >= segment.start && (currentTime < end || index === segments.length - 1)) {
-        return index;
-      }
-    }
-
+    const segs = this.cache?.source.segments, len = segs?.length ?? 0;
+    if (!segs || len === 0 || !Number.isFinite(currentTime)) return -1;
+    const hit = (i: number) => { const s = segs[i]; return Boolean(s && currentTime >= s.start && (currentTime < (segs[i + 1]?.start ?? s.end) || i === len - 1)); };
+    const prev = this.sub.activeIndex;
+    if (prev >= 0 && prev < len && hit(prev)) return prev;
+    if (prev + 1 >= 0 && prev + 1 < len && hit(prev + 1)) return prev + 1;
+    let lo = 0, hi = len - 1, cand = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (segs[mid].start <= currentTime) { cand = mid; lo = mid + 1; } else hi = mid - 1; }
+    if (cand >= 0 && hit(cand)) return cand;
+    if (len > 1 && segs[0].start > segs[len - 1].start) { for (let i = 0; i < len; i += 1) if (hit(i)) return i; }
     return -1;
   }
 
-  private shouldAutoFollowSubtitle(): boolean {
-    return this.activeView === "subtitle" && Date.now() - this.lastSubtitleManualScrollAt > 1800;
-  }
-
   private scrollActiveSubtitleIntoView(index: number): void {
-    const item = this.root.querySelector<HTMLElement>(`.subtitle-item[data-subtitle-index="${index}"]`);
+    const item = this.sub.items?.[index] ?? this.q(`.subtitle-item[data-subtitle-index="${index}"]`);
     if (!item?.scrollIntoView) return;
-
-    this.autoScrollingSubtitle = true;
+    this.sub.autoScrolling = true;
     item.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-    if (this.autoScrollingSubtitleTimer !== undefined) {
-      window.clearTimeout(this.autoScrollingSubtitleTimer);
-    }
-    this.autoScrollingSubtitleTimer = window.setTimeout(() => {
-      this.autoScrollingSubtitle = false;
-      this.autoScrollingSubtitleTimer = undefined;
-    }, 250);
+    this.setTimer("autoScrollSubtitle", 250, () => { this.sub.autoScrolling = false; });
   }
 
   private openSettingsPanel(): void {
-    this.settingsExiting = false;
-    this.settingsEntering = true;
-    this.providerModelMenu.pickerOpenProviderId = undefined;
-    this.sourceTextViewOpen = false;
-    this.panelView = "settings";
-    this.render();
-    void this.refreshCommandShortcutsInSettings();
-    void this.probeDeepSeekWebFromSettings();
-  }
-
-  private startDrag(event: Event): void {
-    this.geometry.startDrag(event);
-  }
-
-  private updateResizeCursor(event: PointerEvent): void {
-    this.geometry.updateResizeCursor(event);
-  }
-
-  private startResize(event: PointerEvent): void {
-    this.geometry.startResize(event);
+    this.st.settingsExiting = false; this.st.settingsEntering = true; this.providerModelMenu.pickerOpenProviderId = undefined;
+    this.clearTimer("sourceTextEnter", "sourceTextExit", "dockHide"); this.st.sourceTextViewEntering = false; this.sourceTextViewOpen = false;
+    this.st.savedContentChromeHidden = false; this.setSummaryChromeHidden(false); this.q(".panel")?.classList.remove("dock-hidden");
+    this.panelView = "settings"; this.render(); void this.refreshCommandShortcutsInSettings(); void this.probeDeepSeekWebFromSettings();
   }
 
   private renderToast(text: string, kind: "info" | "success" | "error" = "info"): void {
     showToast(text, kind);
+    if (navigator.vibrate) { try { if (kind === "success") navigator.vibrate(10); else if (kind === "error") navigator.vibrate([10, 50, 10]); } catch { /* ignore */ } }
+  }
 
-    // Apple Design § Multimodal feedback — differentiate success/failure with haptics
-    if (navigator.vibrate) {
-      try {
-        if (kind === "success") {
-          navigator.vibrate(10);
-        } else if (kind === "error") {
-          navigator.vibrate([10, 50, 10]);
-        }
-      } catch {
-        // Vibration API may fail silently in some contexts
-      }
+  private startSettingsFeedback(kind: "save" | DataFeedbackKind): void {
+    if (kind === "save") {
+      this.st.settingsSaveFeedback = true;
+      const sync = (v: boolean) => { const b = this.q("[data-settings-sync-status]"); b?.classList.toggle("visible", v); b?.toggleAttribute("data-visible", v); };
+      sync(true); this.setTimer("settingsSync", 1200, () => { this.st.settingsSaveFeedback = false; sync(false); });
+      return;
     }
+    this.st.settingsDataFeedback = kind;
+    const syncBtn = (active: boolean) => { const btn = this.q<HTMLButtonElement>(kind === "current-cache" ? "[data-action='clear-current-page-cache']" : "[data-action='clear-summary-cache']"); if (btn) { btn.classList.toggle("success", active); btn.textContent = active ? "已清除" : "清除"; } };
+    syncBtn(true); this.setTimer("settingsFeedback", 1200, () => { this.st.settingsDataFeedback = undefined; syncBtn(false); });
   }
 
-  private startTopActionFeedback(action: "refresh", button?: HTMLElement): void {
-    if (this.topActionFeedbackTimer !== undefined) {
-      window.clearTimeout(this.topActionFeedbackTimer);
-    }
-    this.topActionFeedback = action;
-    button?.classList.add("spinning");
-    this.topActionFeedbackTimer = window.setTimeout(() => {
-      this.topActionFeedback = undefined;
-      this.root.querySelector<HTMLElement>(`[data-action='${action}']`)?.classList.remove("spinning");
-      this.topActionFeedbackTimer = undefined;
-    }, 650);
-  }
-
-  private startSettingsFeedback(kind: SettingsFeedbackKind): void {
-    if (this.settingsFeedbackTimer !== undefined) {
-      window.clearTimeout(this.settingsFeedbackTimer);
-    }
-    this.settingsSaveFeedback = kind === "save";
-    this.settingsDataFeedback = kind === "save" ? undefined : kind;
-    this.updateSettingsFeedbackButton(kind, true);
-    this.settingsFeedbackTimer = window.setTimeout(() => {
-      this.settingsSaveFeedback = false;
-      this.settingsDataFeedback = undefined;
-      this.settingsFeedbackTimer = undefined;
-      this.updateSettingsFeedbackButton(kind, false);
-    }, 1200);
-  }
-
-  private updateSettingsFeedbackButton(kind: SettingsFeedbackKind, active: boolean): void {
-    const selectorByKind: Record<SettingsFeedbackKind, string> = {
-      save: "[data-action='save-panel-settings']",
-      "current-cache": "[data-action='clear-current-page-cache']",
-      "all-cache": "[data-action='clear-summary-cache']"
-    };
-    const button = this.root.querySelector<HTMLButtonElement>(selectorByKind[kind]);
-    if (!button) return;
-    button.classList.toggle("success", active);
-    button.textContent = active
-      ? kind === "save" ? "已保存" : "已清除"
-      : kind === "save" ? "保存" : "清除";
-  }
-
-  private async openExtensionShortcuts(): Promise<void> {
-    await openExtensionShortcuts();
-  }
-
-
-  private async copySourceText(): Promise<void> {
-    const sourceExport = resolveSourceTextExport(this.cache?.source, document.title);
-    if (!sourceExport) return;
+  private async exportSourceText(mode: "copy" | "download"): Promise<void> {
+    if (mode === "download" && this.q("[data-action='download-source-text']")?.dataset.feedbackTimer) return;
+    const exp = resolveSourceTextExport(this.cache?.source, document.title);
+    if (!exp) return;
+    const action = mode === "copy" ? "copy-source-text" : "download-source-text";
     try {
-      await writeClipboard(sourceExport.content);
-      this.flashButtonSuccess("copy-source-text");
-    } catch {
-      this.flashButtonFailure("copy-source-text");
-    }
+      if (mode === "copy") await writeClipboard(exp.content); else triggerFileDownload(exp.filename, exp.content, exp.mime);
+      this.flashActionFeedback(action, "success");
+    } catch { this.flashActionFeedback(action, "failure"); }
   }
 
-  private downloadSourceText(): void {
-    const button = this.root.querySelector<HTMLElement>("[data-action='download-source-text']");
-    // 反馈期内不重复触发，避免连点出现两次下载。
-    if (button?.dataset.feedbackTimer) return;
-    const sourceExport = resolveSourceTextExport(this.cache?.source, document.title);
-    if (!sourceExport) return;
-    try {
-      triggerFileDownload(sourceExport.filename, sourceExport.content, sourceExport.mime);
-      this.flashActionSuccess("download-source-text");
-    } catch {
-      this.flashActionFailure("download-source-text");
-    }
-  }
-
-  private async copySummary(): Promise<void> {
-    const text = this.activeView === "subtitle"
-      ? formatSubtitlePlainText(this.subtitleTransform.visibleSourceSegments(), this.subtitleTransform.visibleTranslatedSegments())
-      : formatSummaryMarkdown(this.cache, document.title);
-    if (!text) return;
-
-    try {
-      await writeClipboard(text);
-      this.flashActionSuccess("copy-summary");
-    } catch {
-      // Silent fail
-    }
-  }
-
-
-
-  private downloadSummary(): void {
-    const isSubtitle = this.activeView === "subtitle";
-    const content = isSubtitle
-      ? formatSubtitleSrt(this.subtitleTransform.visibleSourceSegments(), this.subtitleTransform.visibleTranslatedSegments())
+  private async exportActiveContent(mode: "copy" | "download"): Promise<void> {
+    const isSub = this.activeView === "subtitle";
+    const content = isSub
+      ? (mode === "copy" ? formatSubtitlePlainText : formatSubtitleSrt)(this.subtitleTransform.visibleSourceSegments(), this.subtitleTransform.visibleTranslatedSegments())
       : formatSummaryMarkdown(this.cache, document.title);
     if (!content) return;
-
     try {
-      triggerFileDownload(
-        isSubtitle
-          ? buildSrtFilename(this.cache?.source.title || document.title)
-          : buildMarkdownFilename(this.cache?.summary?.title || this.cache?.source.title || document.title),
-        content,
-        isSubtitle ? "application/x-subrip;charset=utf-8" : "text/markdown;charset=utf-8"
-      );
-      this.flashActionSuccess("download-summary");
-    } catch {
-      // Silent fail; the copy action remains available as a fallback.
-    }
+      if (mode === "copy") { await writeClipboard(content); this.flashActionFeedback("copy-summary", "success"); }
+      else {
+        triggerFileDownload(isSub ? buildSrtFilename(this.cache?.source.title || document.title) : buildMarkdownFilename(this.cache?.summary?.title || this.cache?.source.title || document.title), content, isSub ? "application/x-subrip;charset=utf-8" : "text/markdown;charset=utf-8");
+        this.flashActionFeedback("download-summary", "success");
+      }
+    } catch { /* silent */ }
   }
 
-  private flashActionSuccess(action: string): void {
-    const button = this.root.querySelector<HTMLElement>(`[data-action='${action}']`);
-    if (!button) return;
-    window.clearTimeout(Number(button.dataset.feedbackTimer || 0));
-    button.dataset.feedbackTimer = String(window.setTimeout(() => {
-      button.classList.remove("success");
-      setTrustedInnerHTML(button, renderActionIcon(action));
-      delete button.dataset.feedbackTimer;
-    }, 900));
-    button.classList.remove("failure");
-    button.classList.add("success");
-    setTrustedInnerHTML(button, renderLucideIcon("check"));
+  private flashActionFeedback(action: string, kind: "success" | "failure"): void {
+    const btn = this.q(`[data-action='${action}']`);
+    if (!btn) return;
+    window.clearTimeout(Number(btn.dataset.feedbackTimer || 0));
+    btn.dataset.feedbackTimer = String(window.setTimeout(() => { btn.classList.remove(kind); setTrustedInnerHTML(btn, renderActionIcon(action)); delete btn.dataset.feedbackTimer; }, 900));
+    btn.classList.remove(kind === "success" ? "failure" : "success"); btn.classList.add(kind);
+    setTrustedInnerHTML(btn, renderKubaiIcon(kind === "success" ? "check" : "x"));
   }
 
-  private flashActionFailure(action: string): void {
-    const button = this.root.querySelector<HTMLElement>(`[data-action='${action}']`);
-    if (!button) return;
-    window.clearTimeout(Number(button.dataset.feedbackTimer || 0));
-    button.dataset.feedbackTimer = String(window.setTimeout(() => {
-      button.classList.remove("failure");
-      setTrustedInnerHTML(button, renderActionIcon(action));
-      delete button.dataset.feedbackTimer;
-    }, 900));
-    button.classList.remove("success");
-    button.classList.add("failure");
-    setTrustedInnerHTML(button, renderLucideIcon("x"));
-  }
-
-
-  private flashButtonSuccess(action: string): void {
-    const button = this.root.querySelector<HTMLElement>(`[data-action='${action}']`);
-    if (!button) return;
-    window.clearTimeout(Number(button.dataset.feedbackTimer || 0));
-    button.dataset.feedbackTimer = String(window.setTimeout(() => {
-      button.classList.remove("success");
-      setTrustedInnerHTML(button, renderLucideIcon("copy"));
-      delete button.dataset.feedbackTimer;
-    }, 900));
-    button.classList.add("success");
-    setTrustedInnerHTML(button, renderLucideIcon("check"));
-  }
-
-  private flashButtonFailure(action: string): void {
-    const button = this.root.querySelector<HTMLElement>(`[data-action='${action}']`);
-    if (!button) return;
-    window.clearTimeout(Number(button.dataset.feedbackTimer || 0));
-    button.dataset.feedbackTimer = String(window.setTimeout(() => {
-      button.classList.remove("failure");
-      setTrustedInnerHTML(button, renderLucideIcon("copy"));
-      delete button.dataset.feedbackTimer;
-    }, 900));
-    button.classList.add("failure");
-    setTrustedInnerHTML(button, renderLucideIcon("x"));
-  }
-
-  private resetSourceDerivedState(): void {
-    this.sourceTextViewOpen = false;
-    this.subtitleTransform.reset();
-    this.activeSubtitleIndex = -1;
+  private resetSourceDerivedState(options: { preserveSourceTextView?: boolean } = {}): void {
+    if (!options.preserveSourceTextView) { this.clearTimer("sourceTextEnter", "sourceTextExit"); this.st.sourceTextViewEntering = false; this.sourceTextViewOpen = false; }
+    this.subtitleTransform.reset(); this.sub.activeIndex = -1; this.sub.activeEl = undefined; this.sub.items = undefined;
   }
 
   private async switchModel(value: string): Promise<void> {
     if (!this.settings || !this.providers) return;
-    const [providerId, ...modelParts] = value.split(":");
-    const modelId = modelParts.join(":");
+    const [providerId, ...parts] = value.split(":"), modelId = parts.join(":");
     if (!isProviderId(providerId) || !modelId) return;
-
     this.settings = { ...this.settings, defaultProvider: providerId };
-    const nextProviderConfig = providerId === DEEPSEEK_WEB_PROVIDER_ID
-      ? createDeepSeekWebProviderConfig(modelId, this.settings?.deepseekWebModels)
-      : {
-          ...this.providers[providerId],
-          selectedModel: modelId
-        };
-    this.providers = {
-      ...this.providers,
-      [providerId]: nextProviderConfig
-    };
-
-    await saveSettings(this.settings);
-    await saveProviders(this.providers);
-    this.updateHeaderModelSelects();
-    this.renderToast("模型已切换", "success");
-  }
-
-  private updateHeaderModelSelects(): void {
-    const brand = this.root.querySelector<HTMLElement>(".brand");
-    if (brand) {
-      brand.replaceChildren(this.createElementFromHtml(this.renderModelSelect()));
-    }
-    const thinkingSlot = this.root.querySelector<HTMLElement>(".thinking-slot");
-    if (thinkingSlot) {
-      const thinkingHtml = this.renderThinkingLevelSelect();
-      if (thinkingHtml) {
-        thinkingSlot.replaceChildren(this.createElementFromHtml(thinkingHtml));
-      } else {
-        thinkingSlot.replaceChildren();
-      }
-    }
-    this.bindHeaderModelEvents();
+    this.providers = { ...this.providers, [providerId]: providerId === DEEPSEEK_WEB_PROVIDER_ID ? createDeepSeekWebProviderConfig(modelId, this.settings.deepseekWebModels) : { ...this.providers[providerId], selectedModel: modelId } };
+    await saveSettings(this.settings); await saveProviders(this.providers);
+    const brand = this.q(".brand"), slot = this.q(".thinking-slot");
+    if (brand) { brand.querySelectorAll<HTMLDetailsElement>("details").forEach(detachFloatingMenuListeners); this.closeCascadeSubmenu(true); brand.replaceChildren(this.createElementFromHtml(this.renderModelSelect())); }
+    if (slot) { slot.querySelectorAll<HTMLDetailsElement>("details").forEach(detachFloatingMenuListeners); const html = this.renderThinkingLevelSelect(); if (html) slot.replaceChildren(this.createElementFromHtml(html)); else slot.replaceChildren(); }
+    this.bindHeaderModelEvents(); this.syncLiquidControls(); this.renderToast("模型已切换", "success");
   }
 
   private bindHeaderModelEvents(): void {
-    this.root.querySelectorAll<HTMLElement>("[data-action='model-option']").forEach((button) => {
-      button.addEventListener("click", () => {
-        void this.switchModel(button.dataset.value ?? "");
-      });
+    this.qa("[data-action='model-option']").forEach((b) => b.addEventListener("click", () => void this.switchModel(b.dataset.value ?? "")));
+    this.bindCascadeModelMenu();
+    this.qa("[data-action='thinking-toggle']").forEach((t) => {
+      t.addEventListener("click", () => void this.setThinkingLevel(undefined, false));
+      t.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void this.setThinkingLevel(undefined, false); } });
     });
-    this.root.querySelectorAll<HTMLElement>("[data-action='thinking-toggle']").forEach((toggle) => {
-      toggle.addEventListener("click", () => {
-        void this.toggleThinkingLevel();
-      });
-      toggle.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          void this.toggleThinkingLevel();
-        }
-      });
+    this.qa("[data-action='thinking-option']").forEach((b) => b.addEventListener("click", () => void this.setThinkingLevel(b.dataset.value ?? "", true)));
+  }
+
+  private bindCascadeModelMenu(): void {
+    this.cascade.ctrl?.destroy(); this.cascade.ctrl = undefined;
+    const menu = this.q<HTMLDetailsElement>(".model-menu.model-menu-cascade"), rootList = menu?.querySelector<HTMLElement>(".model-cascade-root");
+    if (!menu || !rootList) return;
+    const ctrl = createCascadeMenuController({
+      openDelayMs: 220, switchDelayMs: 360, graceMs: 1200,
+      onActivate: (id) => { if (this.root.contains(menu) && menu.open && !menu.classList.contains("closing")) this.openCascadeSubmenu(id, false, true); },
+      onClose: () => { if (!this.cascade.closing) this.closeCascadeSubmenu(false); }
     });
-    this.root.querySelectorAll<HTMLElement>("[data-action='thinking-option']").forEach((button) => {
-      button.addEventListener("click", () => {
-        void this.switchThinkingLevel(button.dataset.value ?? "");
-      });
+    this.cascade.ctrl = ctrl;
+    rootList.addEventListener("pointermove", (e) => ctrl.pointerMove({ x: e.clientX, y: e.clientY }));
+    rootList.addEventListener("pointerleave", (e) => { if (!(e.relatedTarget instanceof Element && e.relatedTarget.closest(".cascade-submenu"))) ctrl.pointerLeave(); });
+    rootList.querySelectorAll<HTMLElement>("[data-action='cascade-provider']").forEach((row) => {
+      const id = row.dataset.cascadeProvider; if (!id) return;
+      row.addEventListener("pointerenter", (e) => { rootList.querySelectorAll<HTMLElement>(".cascade-parent-row").forEach((item) => item.classList.toggle("is-hovered", item === row)); ctrl.pointerEnterProvider(id, { x: e.clientX, y: e.clientY }, e.pointerType); });
+      row.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); this.openCascadeSubmenu(id, false); });
     });
   }
 
-  private async switchThinkingLevel(value: string): Promise<void> {
-    if (!this.settings) return;
-    const context = this.resolveHeaderModelContext();
-    if (!context?.currentConfig) return;
-    const modelId = context.currentConfig.selectedModel;
-    const currentModel = context.currentModels.find((model) => model.id === modelId);
-    const options = thinkingOptionsForModel(context.currentProvider, modelId, currentModel?.thinkingLevels);
-    if (!options.some((option) => option.value === value)) return;
+  private openCascadeSubmenu(providerId: ProviderId, focusFirst: boolean, requireOpen = false): void {
+    const ctx = this.resolveHeaderModelContext(), panel = this.q(".panel"), menu = this.q<HTMLDetailsElement>(".model-menu.model-menu-cascade"), rootList = menu?.querySelector<HTMLElement>(".model-cascade-root");
+    if (!ctx || !panel || !menu || !rootList || !this.root.contains(menu) || menu.classList.contains("closing") || (requireOpen && !menu.open)) return;
+    const provider = this.resolveAvailableModelProviders(ctx.providers).find((p) => p.id === providerId);
+    if (!provider) return;
 
-    const nextSettings: Settings = {
-      ...this.settings,
-      modelThinkingLevels: {
-        ...(this.settings.modelThinkingLevels ?? {}),
-        [modelThinkingKey(context.currentProvider, modelId)]: value as ModelThinkingLevel
-      }
-    };
+    this.clearTimer("cascadeClose"); this.cascade.providerId = providerId;
+    rootList.querySelectorAll<HTMLElement>(".cascade-parent-row").forEach((r) => { const exp = r.dataset.cascadeProvider === providerId; r.classList.toggle("is-expanded", exp); r.setAttribute("aria-expanded", String(exp)); });
+    const labels = formatModelDisplayLabels(provider.models.map((m) => m.label || m.id)), curModel = ctx.currentConfig?.selectedModel ?? "";
+    const opts = provider.models.map((m, i) => { const raw = m.label || m.id; return renderModelOptionHtml(`${provider.id}:${m.id}`, labels.get(raw) ?? raw, raw, provider.id === ctx.currentProvider && m.id === curModel, i); }).join("");
+    this.q(".panel > .cascade-submenu")?.remove();
+    const sub = this.createElementFromHtml(`<div class="cascade-submenu open" role="listbox" aria-label="${escapeAttribute(provider.name)} 模型列表" data-cascade-submenu-provider="${escapeAttribute(providerId)}"><div class="cascade-sub-header"><span>${escapeHtml(provider.name)}</span></div>${opts}</div>`);
+    panel.append(sub);
 
-    this.settings = nextSettings;
-    await saveSettings(nextSettings);
-    document.dispatchEvent(new CustomEvent("youmind:settings-updated", { detail: nextSettings }));
-    this.updateThinkingLevelSelectInPlace();
-    this.closeThinkingMenu();
+    const pRect = panel.getBoundingClientRect(), rRect = rootList.getBoundingClientRect();
+    const rowRect = rootList.querySelector<HTMLElement>(`[data-cascade-provider="${cssEscape(providerId)}"]`)?.getBoundingClientRect() ?? rRect;
+    const w = sub.offsetWidth || 224, rightSpace = window.innerWidth - rRect.right - 16, openLeft = rightSpace < w && rRect.left - 16 > rightSpace;
+    if (openLeft) sub.setAttribute("data-side", "left");
+    sub.style.top = `${pRect.height > 0 ? Math.max(8, Math.round(rowRect.top - pRect.top - 8)) : 54}px`;
+    sub.style.left = `${pRect.width > 0 ? Math.round(openLeft ? rRect.left - pRect.left - w - 8 : rRect.right - pRect.left + 8) : 164}px`;
+    const sRect = sub.getBoundingClientRect();
+    if (sRect.width > 0 && sRect.height > 0) this.cascade.ctrl?.setSubmenuBounds({ left: sRect.left, right: sRect.right, top: sRect.top, bottom: sRect.bottom });
+    sub.addEventListener("pointerenter", () => this.cascade.ctrl?.pointerEnterSubmenu());
+    sub.addEventListener("pointerleave", (e) => { if (!(e.relatedTarget instanceof Element && e.relatedTarget.closest(".model-cascade-root"))) this.cascade.ctrl?.pointerLeave(); });
+    sub.addEventListener("scroll", () => syncScrollFadeAttributes(sub), { passive: true });
+    syncScrollFadeAttributes(sub); syncOverflowAttributes(sub, ".liquid-option-label");
+    if (focusFirst) { const first = sub.querySelector<HTMLButtonElement>(".liquid-option:not(:disabled)"); first?.classList.add("is-focused"); first?.focus({ preventScroll: true }); }
   }
 
-  private async toggleThinkingLevel(): Promise<void> {
-    if (!this.settings) return;
-    const context = this.resolveHeaderModelContext();
-    if (!context?.currentConfig) return;
-    const modelId = context.currentConfig.selectedModel;
-    const currentModel = context.currentModels.find((model) => model.id === modelId);
-    const options = thinkingOptionsForModel(context.currentProvider, modelId, currentModel?.thinkingLevels);
-    if (options.length < 2) return;
-
-    const selectedValue = this.resolveThinkingLevel(context.currentProvider, modelId, options);
-    const isOn = selectedValue !== options[0]?.value;
-    const nextValue = isOn ? options[0].value : options[1].value;
-    if (!options.some((option) => option.value === nextValue)) return;
-
-    const nextSettings: Settings = {
-      ...this.settings,
-      modelThinkingLevels: {
-        ...(this.settings.modelThinkingLevels ?? {}),
-        [modelThinkingKey(context.currentProvider, modelId)]: nextValue as ModelThinkingLevel
-      }
-    };
-
-    this.settings = nextSettings;
-    await saveSettings(nextSettings);
-    document.dispatchEvent(new CustomEvent("youmind:settings-updated", { detail: nextSettings }));
-    this.updateThinkingLevelSelectInPlace();
+  private closeCascadeSubmenu(immediate: boolean): void {
+    this.clearTimer("cascadeClose"); this.cascade.providerId = undefined;
+    if (!this.cascade.closing) { this.cascade.closing = true; try { this.cascade.ctrl?.close(); } finally { this.cascade.closing = false; } }
+    this.qa(".cascade-parent-row").forEach((r) => { r.classList.remove("is-expanded", "is-hovered"); r.setAttribute("aria-expanded", "false"); });
+    const sub = this.q(".panel > .cascade-submenu");
+    if (sub) this.exitAnimated(sub, "closing", MENU_CLOSE_MS, "cascadeClose", () => sub.remove(), immediate);
   }
 
-  private updateThinkingLevelSelectInPlace(): void {
-    const context = this.resolveHeaderModelContext();
-    if (!context?.currentConfig) return;
-    const modelId = context.currentConfig.selectedModel;
-    const currentModel = context.currentModels.find((model) => model.id === modelId);
-    const options = thinkingOptionsForModel(context.currentProvider, modelId, currentModel?.thinkingLevels);
-    const selectedValue = this.resolveThinkingLevel(context.currentProvider, modelId, options);
-    const selectedOption = options.find((option) => option.value === selectedValue);
-    const isOn = selectedValue !== options[0]?.value;
-    const toggle = this.root.querySelector<HTMLElement>("[data-action='thinking-toggle']");
-    if (toggle) {
-      toggle.setAttribute("aria-checked", String(isOn));
-      toggle.classList.toggle("thinking-toggle-on", isOn);
+  private handleCascadeSubmenuKeydown(event: KeyboardEvent, submenu: HTMLElement): boolean {
+    const id = submenu.dataset.cascadeSubmenuProvider;
+    if (event.key === "ArrowLeft" || event.key === "Escape") {
+      event.preventDefault(); event.stopPropagation(); this.closeCascadeSubmenu(false);
+      if (event.key === "Escape") { this.closeDetailsMenu(this.q<HTMLDetailsElement>(".model-menu[open]")); this.q(".model-menu > .model-trigger")?.focus({ preventScroll: true }); }
+      else if (id) this.q(`.cascade-parent-row[data-cascade-provider="${cssEscape(id)}"]`)?.focus({ preventScroll: true });
+      return true;
     }
-    const currentLabel = this.root.querySelector<HTMLElement>(".thinking-current");
-    if (currentLabel && selectedOption) currentLabel.textContent = selectedOption.label;
-    this.root.querySelectorAll<HTMLElement>("[data-action='thinking-option']").forEach((option) => {
-      const active = option.dataset.value === selectedValue;
-      option.classList.toggle("active", active);
-      if (active) {
-        option.setAttribute("aria-selected", "true");
-      } else {
-        option.removeAttribute("aria-selected");
-      }
-    });
+    const items = Array.from(submenu.querySelectorAll<HTMLButtonElement>(".liquid-option:not(:disabled)"));
+    if (!items.length) return false;
+    const cur = items.findIndex((i) => i === this.root.activeElement || i === event.target);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : cur < 0 ? (event.key === "ArrowDown" ? 0 : items.length - 1) : (cur + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      items.forEach((item, i) => item.classList.toggle("is-focused", i === next));
+      items[next]?.focus({ preventScroll: true }); items[next]?.scrollIntoView?.({ block: "nearest" });
+      return true;
+    }
+    if ((event.key === "Enter" || event.key === " ") && cur >= 0) { event.preventDefault(); items[cur]?.click(); return true; }
+    return false;
+  }
+
+  private async setThinkingLevel(explicitValue: string | undefined, closeMenu: boolean): Promise<void> {
+    if (!this.settings) return;
+    const tc = this.resolveThinkingContext();
+    if (!tc) return;
+    const nextValue = explicitValue ?? (tc.options.length >= 2 ? (tc.selectedValue !== tc.options[0].value ? tc.options[0].value : tc.options[1].value) : "");
+    if (!tc.options.some((o) => o.value === nextValue)) return;
+    const nextSettings: Settings = { ...this.settings, modelThinkingLevels: { ...(this.settings.modelThinkingLevels ?? {}), [`${tc.providerId}:${tc.modelId}`]: nextValue as ModelThinkingLevel } };
+    this.settings = nextSettings; await saveSettings(nextSettings);
+    document.dispatchEvent(new CustomEvent("youmind:settings-updated", { detail: nextSettings }));
+    const updated = this.resolveThinkingContext();
+    if (updated) {
+      const isOn = updated.selectedValue !== updated.options[0]?.value, toggle = this.q("[data-action='thinking-toggle']"), label = this.q(".thinking-current");
+      if (toggle) { toggle.setAttribute("aria-checked", String(isOn)); toggle.classList.toggle("thinking-toggle-on", isOn); }
+      if (label) label.textContent = updated.selectedOption.label;
+      this.qa("[data-action='thinking-option']").forEach((opt) => { const a = opt.dataset.value === updated.selectedValue; opt.classList.toggle("active", a); if (a) opt.setAttribute("aria-selected", "true"); else opt.removeAttribute("aria-selected"); });
+    }
+    if (closeMenu) this.closeDetailsMenu(this.q<HTMLDetailsElement>(".thinking-menu[open]"));
   }
 
   private async savePanelSettings(options: { feedback?: boolean; render?: boolean } = {}): Promise<void> {
     if (!this.settings || !this.providers) return;
-    const { feedback = true, render = false } = options;
-    const scrollTop = this.root.querySelector<HTMLElement>(".panel-settings")?.scrollTop ?? 0;
-
-    const currentProviders = sanitizePanelProviders(this.providers);
-    const selectedProvider = this.readPanelSelect<ProviderId>("defaultProvider",
-      currentProviders[this.settings.defaultProvider]
-      || this.settings.defaultProvider === DEEPSEEK_WEB_PROVIDER_ID
-        ? this.settings.defaultProvider : ""
-    );
-    const defaultProvider = currentProviders[selectedProvider]
-      || selectedProvider === DEEPSEEK_WEB_PROVIDER_ID
-      ? selectedProvider : "";
-    const themeMode = this.readPanelSelect<ThemeMode>("themeMode", this.settings.themeMode);
-    const nextProviders = this.readPanelProviders(currentProviders);
+    const { feedback = true, render = false } = options, top = this.q(".panel-settings")?.scrollTop ?? 0;
+    const curProviders = sanitizePanelProviders(this.providers), readVal = (key: string) => this.q<HTMLInputElement>(`[data-panel-setting="${key}"]`)?.value;
+    const curDef = curProviders[this.settings.defaultProvider] || this.settings.defaultProvider === DEEPSEEK_WEB_PROVIDER_ID ? this.settings.defaultProvider : "";
+    const picked = (readVal("defaultProvider") || curDef) as ProviderId, defaultProvider: ProviderId = curProviders[picked] || picked === DEEPSEEK_WEB_PROVIDER_ID ? picked : "";
+    const nextProviders = this.readPanelProviders(curProviders);
     if (defaultProvider === DEEPSEEK_WEB_PROVIDER_ID) {
-      nextProviders[DEEPSEEK_WEB_PROVIDER_ID] = createDeepSeekWebProviderConfig(
-        this.root.querySelector<HTMLInputElement>(`[data-panel-provider-model="${DEEPSEEK_WEB_PROVIDER_ID}"]`)?.value
-          ?? this.providers?.[DEEPSEEK_WEB_PROVIDER_ID]?.selectedModel
-          ?? DEEPSEEK_WEB_MODELS[0]?.id
-          ?? "",
-        this.settings?.deepseekWebModels
-      );
-    } else if (this.providers?.[DEEPSEEK_WEB_PROVIDER_ID]) {
-      nextProviders[DEEPSEEK_WEB_PROVIDER_ID] = this.providers[DEEPSEEK_WEB_PROVIDER_ID];
-    }
+      nextProviders[DEEPSEEK_WEB_PROVIDER_ID] = createDeepSeekWebProviderConfig(this.q<HTMLInputElement>(`[data-panel-provider-model="${DEEPSEEK_WEB_PROVIDER_ID}"]`)?.value ?? this.providers[DEEPSEEK_WEB_PROVIDER_ID]?.selectedModel ?? DEEPSEEK_WEB_MODELS[0]?.id ?? "", this.settings.deepseekWebModels);
+    } else if (this.providers[DEEPSEEK_WEB_PROVIDER_ID]) nextProviders[DEEPSEEK_WEB_PROVIDER_ID] = this.providers[DEEPSEEK_WEB_PROVIDER_ID];
+    const rawComp = readVal("summaryOutputCompressionMode"), fbComp = this.settings.summaryOutputCompressionMode ?? "off", rawSub = readVal("subtitleTranslationTarget") ?? "", rawLimit = Number(readVal("pageCacheLimit"));
     const nextSettings: Settings = {
-      ...this.settings,
-      defaultProvider,
-      themeMode,
-      autoSummarize: this.readPanelCheckbox("autoSummarize", this.settings.autoSummarize ?? true),
-      summaryOutputCompressionMode: this.readOutputCompressionMode("summaryOutputCompressionMode", this.settings.summaryOutputCompressionMode ?? "off"),
-      subtitleTranslationTarget: this.readSubtitleTranslationTarget(this.settings.subtitleTranslationTarget ?? "zh-Hans"),
-      pageCacheLimit: this.readIntegerSetting("pageCacheLimit", this.settings.pageCacheLimit ?? 100, 1, 500)
+      ...this.settings, defaultProvider, themeMode: (readVal("themeMode") || this.settings.themeMode) as ThemeMode,
+      autoSummarize: this.q<HTMLInputElement>('[data-panel-setting="autoSummarize"]')?.checked ?? (this.settings.autoSummarize ?? true),
+      summaryOutputCompressionMode: rawComp === "off" || rawComp === "lite" || rawComp === "full" || rawComp === "ultra" ? rawComp : fbComp === "lite" || fbComp === "full" || fbComp === "ultra" ? fbComp : "off",
+      subtitleTranslationTarget: isSubtitleTranslationTarget(rawSub) ? rawSub : (this.settings.subtitleTranslationTarget ?? "zh-Hans"),
+      pageCacheLimit: clamp(Math.floor(Number.isFinite(rawLimit) ? rawLimit : (this.settings.pageCacheLimit ?? 100)), 1, 500)
     };
-
-    this.settings = nextSettings;
-    this.providers = nextProviders;
-    this.panelView = "settings";
+    this.settings = nextSettings; this.providers = nextProviders; this.panelView = "settings";
     this.element.setAttribute("data-theme", resolveTheme(nextSettings));
-    if (render) this.renderSettingsInPlace(scrollTop);
-    await saveSettings(nextSettings);
-    await saveProviders(nextProviders);
+    this.syncLiquidControls();
+    if (render) this.renderSettingsInPlace(top);
+    await saveSettings(nextSettings); await saveProviders(nextProviders);
     document.dispatchEvent(new CustomEvent("youmind:settings-updated", { detail: nextSettings }));
     if (feedback) this.startSettingsFeedback("save");
   }
 
-  private requestConfirm(action: "clear-summary-cache"): boolean {
-    if (this.pendingConfirmAction === action) {
-      this.clearPendingConfirm();
-      return true;
-    }
-    this.clearPendingConfirm();
-    this.pendingConfirmAction = action;
-    this.pendingConfirmTimer = window.setTimeout(() => {
-      this.pendingConfirmTimer = undefined;
-      this.clearPendingConfirm();
-      this.renderSettingsInPlace();
-    }, 4000);
-    this.renderSettingsInPlace();
-    return false;
+  private toggleClearAllPopconfirm(): void {
+    if (this.st.popconfirmOpen) { this.closeClearAllPopconfirm({ restoreFocus: true }); return; }
+    this.clearTimer("clearAllPopconfirm"); this.st.popconfirmOpen = true;
+    const anchor = this.q(".panel-popconfirm-anchor"), trig = anchor?.querySelector<HTMLButtonElement>("[data-action='clear-summary-cache']");
+    if (anchor && trig) {
+      trig.classList.add("confirming"); trig.setAttribute("aria-expanded", "true"); anchor.querySelector(".panel-popconfirm")?.remove();
+      const pop = this.createElementFromHtml(CLEAR_ALL_POPCONFIRM_HTML); anchor.append(pop); this.bindPopconfirmDismiss();
+      pop.querySelector<HTMLButtonElement>("[data-action='cancel-clear-summary-cache']")?.focus({ preventScroll: true });
+    } else this.renderSettingsInPlace();
   }
 
-  private clearPendingConfirm(): void {
-    if (this.pendingConfirmTimer !== undefined) {
-      window.clearTimeout(this.pendingConfirmTimer);
-      this.pendingConfirmTimer = undefined;
-    }
-    this.pendingConfirmAction = undefined;
+  private bindPopconfirmDismiss(): void {
+    this.detachPopconfirmListeners();
+    const pop = this.q(".panel-popconfirm"); if (!pop) return;
+    this.st.detachPopScroll = attachOverlayDismissOnExternalScroll(this.root, pop, () => this.closeClearAllPopconfirm({ restoreFocus: false }));
+    const onDown = (e: Event) => { const path = e.composedPath(), trig = this.q("[data-action='clear-summary-cache']"); if (!path.includes(pop) && !(trig && path.includes(trig))) this.closeClearAllPopconfirm({ restoreFocus: false }); };
+    document.addEventListener("pointerdown", onDown, true);
+    this.st.detachPopPointer = () => document.removeEventListener("pointerdown", onDown, true);
   }
 
-  private async clearSummaryCache(): Promise<void> {
-    if (!this.requestConfirm("clear-summary-cache")) return;
-    await clearPageCaches();
-    this.cache = undefined;
-    this.startSettingsFeedback("all-cache");
-  }
+  private detachPopconfirmListeners(): void { this.st.detachPopScroll?.(); this.st.detachPopScroll = undefined; this.st.detachPopPointer?.(); this.st.detachPopPointer = undefined; }
 
-  private async clearCurrentPageCache(): Promise<void> {
-    await clearPageCache(this.cache?.source.url ?? location.href);
-    this.cache = undefined;
-    this.startSettingsFeedback("current-cache");
-  }
-
-  private readPanelSelect<T extends string>(key: string, fallback: T): T {
-    const value = this.root.querySelector<HTMLInputElement>(`[data-panel-setting="${key}"]`)?.value;
-    return (value || fallback) as T;
-  }
-
-  private readPanelCheckbox(
-    key: keyof Pick<Settings, "autoSummarize">,
-    fallback: boolean
-  ): boolean {
-    return this.root.querySelector<HTMLInputElement>(`[data-panel-setting="${key}"]`)?.checked ?? fallback;
-  }
-
-  private readIntegerSetting(key: string, fallback: number, min: number, max: number): number {
-    const value = Number(this.root.querySelector<HTMLInputElement>(`[data-panel-setting='${key}']`)?.value);
-    if (!Number.isFinite(value)) return clamp(fallback, min, max);
-    return clamp(Math.floor(value), min, max);
-  }
-
-  private readOutputCompressionMode(
-    key: keyof Pick<Settings, "summaryOutputCompressionMode">,
-    fallback: OutputCompressionMode
-  ): OutputCompressionMode {
-    const value = this.root.querySelector<HTMLInputElement>(`[data-panel-setting="${key}"]`)?.value;
-    if (value === "off" || value === "lite" || value === "full" || value === "ultra") return value;
-    return fallback === "lite" || fallback === "full" || fallback === "ultra" ? fallback : "off";
-  }
-
-  private readSubtitleTranslationTarget(fallback: SubtitleTranslationTarget): SubtitleTranslationTarget {
-    const value = this.root.querySelector<HTMLInputElement>("[data-panel-setting='subtitleTranslationTarget']")?.value ?? "";
-    return isSubtitleTranslationTarget(value) ? value : fallback;
+  private closeClearAllPopconfirm(options: { immediate?: boolean; restoreFocus?: boolean } = {}): void {
+    this.detachPopconfirmListeners(); this.clearTimer("clearAllPopconfirm"); this.st.popconfirmOpen = false;
+    const trig = this.q<HTMLButtonElement>("[data-action='clear-summary-cache']");
+    trig?.classList.remove("confirming"); trig?.setAttribute("aria-expanded", "false");
+    if (options.restoreFocus && trig?.isConnected) trig.focus({ preventScroll: true });
+    const pop = this.q(".panel-popconfirm");
+    if (pop) this.exitAnimated(pop, "closing", MENU_CLOSE_MS, "clearAllPopconfirm", () => pop.remove(), options.immediate);
   }
 
   private readPanelProviders(fallback: ProviderSettings): ProviderSettings {
     const next: ProviderSettings = {};
-    Object.keys(fallback).forEach((providerId) => {
-      const fallbackConfig = fallback[providerId];
-      if (!fallbackConfig) return;
-      const name = this.root.querySelector<HTMLInputElement>(`[data-panel-provider-field="${cssEscape(providerId)}.name"]`)?.value.trim();
-      const apiKey = this.root.querySelector<HTMLInputElement>(`[data-panel-provider-field="${cssEscape(providerId)}.apiKey"]`)?.value;
-      const baseUrl = this.root.querySelector<HTMLInputElement>(`[data-panel-provider-field="${cssEscape(providerId)}.baseUrl"]`)?.value;
-      const selectedModelInput = this.root.querySelector<HTMLInputElement>(`[data-panel-provider-model="${cssEscape(providerId)}"]`);
-      const rawSelectedModel = selectedModelInput ? selectedModelInput.value : fallbackConfig.selectedModel;
-      const modelInputs = Array.from(this.root.querySelectorAll<HTMLInputElement>(`[data-panel-provider-model-id^="${cssEscape(providerId)}."]`))
-        .sort((a, b) => readProviderModelInputIndex(a) - readProviderModelInputIndex(b));
-      const fallbackModels = panelVisibleModels(fallbackConfig);
-      const modelSource = modelInputs.length
-        ? modelInputs.map((input, index) => ({ id: input.value.trim(), fallbackModel: fallbackModels[index] }))
-        : fallbackModels.map((model) => ({ id: model.id.trim(), fallbackModel: model }));
-      const models = modelSource.map(({ id, fallbackModel }) => {
-        const matchingModel = fallbackModels.find((model) => model.id === id);
-        const sourceModel = matchingModel ?? fallbackModel;
-        return { id, label: id || sourceModel?.label || "", enabled: true, ...(sourceModel?.thinkingLevels ? { thinkingLevels: sourceModel.thinkingLevels } : {}) };
-      });
-      const selectableModels = models.filter((model) => model.id);
-      const selectedModel = selectableModels.some((model) => model.id === rawSelectedModel)
-        ? rawSelectedModel
-        : selectableModels[0]?.id ?? "";
-      next[providerId] = {
-        name: name || fallbackConfig.name || providerId,
-        apiKey: apiKey ?? fallbackConfig.apiKey,
-        baseUrl: baseUrl ?? fallbackConfig.baseUrl,
-        selectedModel,
-        models
-      };
-    });
+    for (const providerId of Object.keys(fallback)) {
+      const fb = fallback[providerId]; if (!fb) continue;
+      const esc = cssEscape(providerId), qVal = (field: string) => this.q<HTMLInputElement>(`[data-panel-provider-field="${esc}.${field}"]`)?.value;
+      const rawSelected = this.q<HTMLInputElement>(`[data-panel-provider-model="${esc}"]`)?.value ?? fb.selectedModel;
+      const inputs = Array.from(this.qa<HTMLInputElement>(`[data-panel-provider-model-id^="${esc}."]`))
+        .sort((a, b) => readModelInputIndex(a) - readModelInputIndex(b));
+      const fbModels = panelVisibleModels(fb), srcList = inputs.length ? inputs.map((el, i) => ({ id: el.value.trim(), fb: fbModels[i] })) : fbModels.map((m) => ({ id: m.id.trim(), fb: m }));
+      const models = srcList.map(({ id, fb: fbModel }) => { const src = fbModels.find((m) => m.id === id) ?? fbModel; return { id, label: id || src?.label || "", enabled: true, ...(src?.thinkingLevels ? { thinkingLevels: src.thinkingLevels } : {}) }; });
+      const selectable = models.filter((m) => m.id);
+      next[providerId] = { name: qVal("name")?.trim() || fb.name || providerId, apiKey: qVal("apiKey") ?? fb.apiKey, baseUrl: qVal("baseUrl") ?? fb.baseUrl, selectedModel: selectable.some((m) => m.id === rawSelected) ? rawSelected : selectable[0]?.id ?? "", models };
+    }
     return next;
   }
 }
 
-function isSameSummarySource(left: SourcePayload, right: SourcePayload): boolean {
-  return (
-    left.url === right.url &&
-    left.title === right.title &&
-    left.sourceKind === right.sourceKind &&
-    left.text === right.text &&
-    summaryHintFingerprint(left.summaryHint) === summaryHintFingerprint(right.summaryHint)
-  );
+function renderModelOptionHtml(value: string, label: string, aria: string, selected: boolean, index: number): string {
+  return `<button class="liquid-option${selected ? " active" : ""}" style="--opt-i: ${index};" data-action="model-option" data-value="${escapeAttribute(value)}" aria-label="${escapeAttribute(aria)}" type="button" role="option" ${selected ? 'aria-selected="true"' : ""}><span class="liquid-option-label">${escapeHtml(label)}</span>${renderActiveIndicator(selected)}</button>`;
 }
 
-function shouldRevalidateBilibiliFallbackCache(cache: PageCache | undefined): boolean {
-  if (!cache?.summary || cache.source.sourceKind !== "fallback") return false;
-  const classification = classifySourcePage(cache.source.url);
-  return classification.platform === "bilibili" && classification.transcriptCandidate;
+function findDirectStreamChild(parent: HTMLElement, attr: string, value: string): HTMLElement | undefined {
+  for (let i = 0; i < parent.children.length; i += 1) { const c = parent.children[i]; if (c instanceof HTMLElement && c.getAttribute(attr) === value) return c; }
+  return undefined;
 }
 
-function summaryHintFingerprint(summary?: SummaryResult): string {
-  return summary ? JSON.stringify(summary) : "";
+function trimStreamTail(parent: HTMLElement, count: number, attr: string): void {
+  for (let i = parent.children.length - 1; i >= count; i -= 1) {
+    const c = parent.children[i] as HTMLElement | undefined;
+    const val = c?.getAttribute(attr);
+    if (val !== null && val !== undefined && (attr === "data-stream-point" || Number(val) >= count)) c?.remove();
+  }
 }
 
-function stripTrailingSummaryTimestamp(value: string): string {
-  return value
-    .replace(/\s*(?:\[(?:\d+:)?\d{1,2}:\d{2}\]|（(?:\d+:)?\d{1,2}:\d{2}）|\((?:\d+:)?\d{1,2}:\d{2}\))\s*$/u, "")
-    .trim();
-}
-
-function modelThinkingKey(providerId: ProviderId, modelId: string): string {
-  return `${providerId}:${modelId}`;
-}
-
-function readProviderModelInputIndex(input: HTMLInputElement): number {
-  const value = input.getAttribute("data-panel-provider-model-id") ?? "";
-  const index = Number(value.slice(value.lastIndexOf(".") + 1));
-  return Number.isFinite(index) ? index : 0;
-}
-
-/* 固定占位插画：一张纸压着另一张，下面几行字。形状与参考图的占位图同构，
-   颜色交给 CSS 变量，浅色是白纸、深色是浅灰纸。 */
-function renderEmptyCoverArt(): string {
-  return `<svg class="empty-cover-art" viewBox="0 0 200 130" aria-hidden="true" focusable="false">
-      <rect class="empty-art-back" x="94" y="18" width="62" height="70" rx="9" />
-      <rect class="empty-art-face" x="30" y="6" width="86" height="88" rx="12" />
-      <rect class="empty-art-line" x="44" y="104" width="74" height="8" rx="4" />
-      <rect class="empty-art-line" x="44" y="118" width="52" height="8" rx="4" />
-    </svg>`;
-}
-
-function webProviderStatusLabel(status: Settings["deepseekWebStatus"]): string {
-  if (status === "available") return "状态：已连接";
-  if (status === "unavailable") return "状态：不可用";
-  return "状态：未检测";
-}
+function formatChunkProgressText(p: SummaryStreamChunkProgress): string { return p.completed >= p.total ? `已完成 ${p.total}/${p.total} 段提炼，正在整合摘要…` : `正在分段提炼（${p.completed}/${p.total}）…`; }
+function renderPageMetaRow(authorName: string | undefined): string { return authorName ? `<span class="page-meta-row"><span class="page-author">${escapeHtml(authorName)}</span></span>` : ""; }
+function renderStatusIcon(state: ProbeState | undefined): string { return renderKubaiIcon(state === "success" ? "check" : state === "failure" ? "x" : "rotate-cw"); }
+function isSameSummarySource(a: SourcePayload, b: SourcePayload): boolean { return a.url === b.url && a.title === b.title && a.sourceKind === b.sourceKind && a.text === b.text && (a.summaryHint ? JSON.stringify(a.summaryHint) : "") === (b.summaryHint ? JSON.stringify(b.summaryHint) : ""); }
+function shouldRevalidateBilibiliFallbackCache(cache: PageCache | undefined): boolean { if (!cache?.summary || cache.source.sourceKind !== "fallback") return false; const c = classifySourcePage(cache.source.url); return c.platform === "bilibili" && c.transcriptCandidate; }
+function readModelInputIndex(input: HTMLInputElement): number { const v = input.getAttribute("data-panel-provider-model-id") ?? "", i = Number(v.slice(v.lastIndexOf(".") + 1)); return Number.isFinite(i) ? i : 0; }
+function isPanelBootstrapResponse(value: unknown): value is { settings: Settings; providers: ProviderSettings; panelState?: PanelState; cache?: PageCache } { if (!value || typeof value !== "object") return false; const c = value as Record<string, unknown>; return Boolean(c.settings && typeof c.settings === "object" && c.providers && typeof c.providers === "object"); }

@@ -1,41 +1,23 @@
-export function clamp(value: number, min: number, max: number): number {
-  return Math.min(Math.max(value, min), max);
-}
+export const clamp = (value: number, min: number, max: number): number => Math.min(Math.max(value, min), max);
 
-export function prefersReducedMotion(): boolean {
-  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
+export const prefersReducedMotion = (): boolean =>
+  typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 export async function writeClipboard(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "true");
-  textarea.style.position = "fixed";
-  textarea.style.left = "-9999px";
-  textarea.style.top = "0";
-  document.documentElement.append(textarea);
-  textarea.select();
-
-  try {
-    if (!document.execCommand("copy")) {
-      throw new Error("Clipboard copy failed");
-    }
-  } finally {
-    textarea.remove();
-  }
+  if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "true");
+  ta.style.cssText = "position:fixed;left:-9999px;top:0";
+  document.documentElement.append(ta);
+  ta.select();
+  try { if (!document.execCommand("copy")) throw new Error("Clipboard copy failed"); }
+  finally { ta.remove(); }
 }
 
-export function cssEscape(value: string): string {
-  return globalThis.CSS?.escape ? globalThis.CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
-}
+export const cssEscape = (value: string): string =>
+  globalThis.CSS?.escape ? globalThis.CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
 
 export function clearMotionAttribute(element: HTMLElement, attribute: string, delayMs: number): void {
-  window.setTimeout(() => {
-    if (element.isConnected) element.removeAttribute(attribute);
-  }, delayMs);
+  window.setTimeout(() => { if (element.isConnected) element.removeAttribute(attribute); }, delayMs);
 }
