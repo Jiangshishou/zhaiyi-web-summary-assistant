@@ -1,25 +1,25 @@
 # 摘意（Zhaiyi）— 网页摘要助手
 
-摘意是一个 Chrome/Edge Manifest V3 扩展：在当前网页打开一个紧凑浮窗，自动抽取正文或视频字幕，生成结构化摘要。
+摘意是一个 Chrome/Edge Manifest V3 扩展：在当前网页打开一个紧凑浮窗，自动抽取正文或视频字幕，生成结构化摘要，并支持围绕当前页面继续对话。
 
 ![摘意图标](public/icons/icon-128.png)
 
 ## 界面预览
 
 <p align="center">
-  <img src="assets/screenshots/panel-light.png" alt="浅色模式下的摘要浮窗" width="260" />
-  <img src="assets/screenshots/panel-dark.png" alt="深色模式下的摘要浮窗" width="260" />
+  <img src="assets/screenshots/panel-light.png" alt="浅色模式下的摘要浮窗" width="255" />
+  <img src="assets/screenshots/panel-dark.png" alt="深色模式下的摘要浮窗" width="255" />
+  <img src="assets/screenshots/settings-light.png" alt="浮窗内设置页与磨砂下拉菜单" width="255" />
 </p>
 
-## 功能
+## 功能亮点
 
-- 点击扩展图标或按 `Ctrl+Shift+Y`（macOS：`Command+Shift+Y`）切换打开或关闭浮窗，支持打开时自动生成摘要。
-- 网页正文抽取使用 Defuddle + Readability 独立按需引擎，支持结合 AI 按块过滤页面噪声与重复内容。
-- DeepSeek 网页端支持识别网页正文图片中的文字内容（OCR），便于总结以截图为主的帖子。
-- YouTube / Bilibili 优先读取字幕，字幕缺失时回退到正文；抖音使用可见字幕与页面文本模式。
-- 支持自定义 OpenAI-compatible 服务商，以及复用浏览器已登录会话的 DeepSeek 网页端。
-- 浮窗内设置可填写服务地址与 API Key、刷新模型列表并选择默认服务商与模型，支持配置摘要详细程度。
-- 浮窗采用双主题（自动/浅色/深色）液态玻璃控件与 Kubai 动态图标，支持拖动、调整高度、正文查看与本地保留。
+- **单开关浮窗**：点击扩展图标或按 `Ctrl+Shift+Y`（macOS：`Command+Shift+Y`）切换打开或关闭浮窗，支持打开时自动生成摘要。
+- **独立正文抽取与 AI 去噪**：普通网页通过 Defuddle + Readability 独立按需引擎抽取正文，结合 AI 按块过滤页面噪声与重复内容，不阻塞主界面加载。
+- **截图文字识别（OCR）**：DeepSeek 网页端支持自动识别网页正文图片中的文字内容，适合总结论坛长图与截图帖。
+- **视频字幕提取与翻译**：YouTube / Bilibili 优先读取字幕，字幕缺失时回退到正文，支持双语字幕翻译与时间点定位；抖音使用可见字幕与页面文本模式。
+- **灵活模型接入**：支持自定义 OpenAI-compatible 服务商（填写服务地址与 API Key 后可刷新模型列表），以及复用浏览器已登录会话的 DeepSeek 网页端，支持思考开关与多档摘要详细程度（完整 / 标准 / 精简 / 极简）。
+- **双主题液态玻璃界面**：支持自动 / 浅色 / 深色主题，内置双主题液态玻璃控件、统一圆角磨砂下拉菜单、Kubai 动态图标、原文一键跳转、完整正文查看与本地记录保留。
 
 ## 支持站点
 
@@ -27,7 +27,7 @@
 
 ## 直接下载
 
-如果不想本地构建，可以在 [Releases](https://github.com/Jiangshishou/zhaiyi-web-summary-assistant/releases) 下载 `zhaiyi-web-summary-assistant-v1.1.zip`，解压后在 `chrome://extensions` 里选择「加载已解压的扩展程序」，指向解压后的目录。Chrome 不支持直接双击安装未上架的 `.crx`，所以这里提供的是 zip 包。
+如果不想本地构建，可以在 [Releases](https://github.com/Jiangshishou/zhaiyi-web-summary-assistant/releases/latest) 下载 `zhaiyi-web-summary-assistant-v1.1.zip`，解压后在 `chrome://extensions` 里选择「加载已解压的扩展程序」，指向解压后的目录。Chrome 不支持直接双击安装未上架的 `.crx`，所以这里提供的是 zip 包。
 
 ## 安装（从源码构建）
 
